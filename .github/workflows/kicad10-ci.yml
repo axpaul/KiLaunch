@@ -1,0 +1,310 @@
+name: KiLaunch — KiCad 10 Hardware CI
+
+on:
+  workflow_call:
+    inputs:
+      project_name:
+        description: 'Nom du projet KiCad sans extension (ex: BR-Motor pour BR-Motor.kicad_sch / .kicad_pcb)'
+        required: true
+        type: string
+      layers:
+        description: 'Nombre de couches cuivre ("auto", "2" ou "4"). Ignoré si .kibot/kibot.yaml existe dans le dépôt appelant.'
+        required: false
+        type: string
+        default: 'auto'
+      strict_drc:
+        description: 'Faire échouer la CI si le DRC PCB remonte des erreurs ou des pistes non connectées'
+        required: false
+        type: boolean
+        default: false
+      low_stock_threshold:
+        description: 'Seuil d alerte stock faible JLCPCB/LCSC'
+        required: false
+        type: number
+        default: 500
+      fail_on_oos:
+        description: 'Faire échouer la CI si un composant BOM monté est à 0 en stock sur JLCPCB/LCSC'
+        required: false
+        type: boolean
+        default: false
+      publish_pages:
+        description: 'Publier le portail public (iBoM, PDF, rendus 3D, stock, Gerbers) sur GitHub Pages lors d un push sur main'
+        required: false
+        type: boolean
+        default: true
+      publish_release:
+        description: 'Créer automatiquement une GitHub Release avec les livrables lors d un tag v*'
+        required: false
+        type: boolean
+        default: true
+      kilaunch_ref:
+        description: 'Branche ou tag de axpaul/KiLaunch utilisé pour charger les scripts et configs KiBot'
+        required: false
+        type: string
+        default: 'main'
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. ERC + DRC + Exports KiBot (PDF schéma, iBoM, BOM, Pack JLCPCB, STEP, 3D)
+  # ---------------------------------------------------------------------------
+  kibot-ci:
+    name: KiCad 10 ERC / DRC & Manufacturing Exports
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    container:
+      image: ghcr.io/inti-cmnb/kicad10_auto_full:latest
+
+    steps:
+      - name: Checkout caller hardware repository
+        uses: actions/checkout@v4
+
+      - name: Checkout KiLaunch shared configs
+        uses: actions/checkout@v4
+        with:
+          repository: axpaul/KiLaunch
+          ref: ${{ inputs.kilaunch_ref }}
+          path: .kilaunch
+
+      - name: Select KiBot configuration (local override or auto 2/4 layers)
+        id: kibot_cfg
+        run: |
+          if [ -f ".kibot/kibot.yaml" ]; then
+            CFG=".kibot/kibot.yaml"
+            echo "Using caller local config: $CFG"
+          else
+            LAYERS="${{ inputs.layers }}"
+            if [ "$LAYERS" = "auto" ]; then
+              if grep -q '"In1.Cu"' "${{ inputs.project_name }}.kicad_pcb"; then
+                LAYERS="4"
+              else
+                LAYERS="2"
+              fi
+            fi
+            if [ "$LAYERS" = "2" ]; then
+              CFG=".kilaunch/kibot/kibot-2layer.yaml"
+            else
+              CFG=".kilaunch/kibot/kibot-4layer.yaml"
+            fi
+            echo "Auto-selected KiLaunch config (${LAYERS}-layer): $CFG"
+          fi
+          echo "config=$CFG" >> "$GITHUB_OUTPUT"
+
+      - name: Run KiBot (ERC + Schematic PDF + BOM + iBoM + JLCPCB Pack + 3D)
+        run: |
+          kibot -c "${{ steps.kibot_cfg.outputs.config }}" \
+            -e "${{ inputs.project_name }}.kicad_sch" \
+            -b "${{ inputs.project_name }}.kicad_pcb" \
+            -d build
+
+      - name: Run PCB DRC Report & Publish Summary
+        run: |
+          mkdir -p build/Reports
+          kicad-cli pcb drc --format json -o build/Reports/drc.json "${{ inputs.project_name }}.kicad_pcb" || true
+          python3 - << 'EOF'
+          import json, os
+          from collections import Counter
+
+          with open('build/Reports/drc.json', encoding='utf-8') as f:
+              drc = json.load(f)
+
+          errors = [v for v in drc.get('violations', []) if v.get('severity') == 'error']
+          warnings = [v for v in drc.get('violations', []) if v.get('severity') == 'warning']
+          unconn = drc.get('unconnected_items', [])
+
+          err_types = Counter(v.get('type') for v in errors)
+          lines = [
+              '## 🔍 KiCad 10 DRC Summary',
+              '',
+              f'- **DRC Errors**: `{len(errors)}`',
+              f'- **DRC Warnings**: `{len(warnings)}`',
+              f'- **Unconnected items (ratsnest)**: `{len(unconn)}`',
+          ]
+          if err_types:
+              lines.append('')
+              lines.append('| Error Type | Count |')
+              lines.append('| :--- | :---: |')
+              for t, c in err_types.most_common():
+                  lines.append(f'| `{t}` | {c} |')
+
+          summary = '\n'.join(lines) + '\n'
+          print(summary)
+          gh_sum = os.environ.get('GITHUB_STEP_SUMMARY')
+          if gh_sum:
+              with open(gh_sum, 'a', encoding='utf-8') as f:
+                  f.write(summary)
+
+          strict = os.environ.get('STRICT_DRC', 'false').lower() == 'true'
+          if strict and (errors or unconn):
+              print('::error::Strict DRC mode enabled and DRC errors or unconnected nets remain.')
+              raise SystemExit(1)
+          elif errors or unconn:
+              print(f'::warning::PCB DRC reported {len(errors)} errors and {len(unconn)} unconnected items.')
+          EOF
+        env:
+          STRICT_DRC: ${{ inputs.strict_drc }}
+
+      - name: Upload Hardware Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.project_name }}-build
+          path: build/
+          retention-days: 30
+
+  # ---------------------------------------------------------------------------
+  # 2. Vérification live du stock JLCPCB / LCSC
+  # ---------------------------------------------------------------------------
+  bom-stock:
+    name: JLCPCB / LCSC Live BOM Stock Check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout caller hardware repository
+        uses: actions/checkout@v4
+
+      - name: Checkout KiLaunch scripts
+        uses: actions/checkout@v4
+        with:
+          repository: axpaul/KiLaunch
+          ref: ${{ inputs.kilaunch_ref }}
+          path: .kilaunch
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Check Live Stock on JLCPCB / LCSC
+        run: |
+          mkdir -p build/Reports
+          EXTRA_FLAGS=""
+          if [ "${{ inputs.fail_on_oos }}" = "true" ]; then
+            EXTRA_FLAGS="--fail-on-oos"
+          fi
+          python3 .kilaunch/scripts/check_lcsc_stock.py \
+            --project-dir . \
+            --low-threshold "${{ inputs.low_stock_threshold }}" \
+            --summary-file build/Reports/lcsc_stock_report.md \
+            ${EXTRA_FLAGS}
+
+      - name: Upload BOM Stock Report
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.project_name }}-lcsc-stock
+          path: build/Reports/lcsc_stock_report.md
+          retention-days: 30
+
+  # ---------------------------------------------------------------------------
+  # 3. Portail public GitHub Pages (uniquement sur push/dispatch sur main)
+  # ---------------------------------------------------------------------------
+  publish-pages:
+    name: Publish Public Portal to GitHub Pages
+    needs: [kibot-ci, bom-stock]
+    if: >-
+      inputs.publish_pages &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Checkout KiLaunch scripts
+        uses: actions/checkout@v4
+        with:
+          repository: axpaul/KiLaunch
+          ref: ${{ inputs.kilaunch_ref }}
+          path: .kilaunch
+
+      - name: Download KiBot build outputs
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.project_name }}-build
+          path: build
+
+      - name: Download BOM stock report
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.project_name }}-lcsc-stock
+          path: build/Reports
+
+      - name: Build static HTML portal (_site)
+        run: |
+          python3 .kilaunch/scripts/build_pages_site.py \
+            --build-dir build \
+            --stock-report build/Reports/lcsc_stock_report.md \
+            --output-dir _site \
+            --project-name "${{ inputs.project_name }}" \
+            --repo "${{ github.repository }}" \
+            --sha "${{ github.sha }}"
+
+      - name: Setup GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  # ---------------------------------------------------------------------------
+  # 4. GitHub Release automatique sur tag v* (fichiers figés téléchargeables)
+  # ---------------------------------------------------------------------------
+  publish-release:
+    name: Publish GitHub Release Assets
+    needs: [kibot-ci, bom-stock]
+    if: inputs.publish_release && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download KiBot build outputs
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.project_name }}-build
+          path: build
+
+      - name: Download BOM stock report
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.project_name }}-lcsc-stock
+          path: build/Reports
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          shopt -s nullglob
+          ASSETS=(
+            build/Schematic/*-schematic.pdf
+            build/BOM/*-ibom.html
+            build/BOM/*-bom.csv
+            build/JLCPCB/*-JLCPCB-Gerbers.zip
+            build/JLCPCB/*-JLCPCB-BOM.csv
+            build/JLCPCB/*-JLCPCB-CPL.csv
+            build/3D/*.step
+            build/3D/*.png
+          )
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --repo "${{ github.repository }}" \
+              --title "${{ inputs.project_name }} ${TAG}" \
+              --notes-file build/Reports/lcsc_stock_report.md
+          fi
