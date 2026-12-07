@@ -1,4 +1,4 @@
-# KiLaunch 🚀
+# KiLaunch
 
 Pipeline **CI/CD matérielle réutilisable** pour projets **KiCad 10** sur GitHub Actions.
 

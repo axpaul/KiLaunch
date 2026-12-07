@@ -221,7 +221,7 @@ def main():
         qty = len(refs)
         if not code:
             no_lcsc_items.append((refs_str, qty, value, mpn, is_dnp))
-            results.append((refs_str, qty, value, mpn, '—', '—', '—', 'ℹ️ Sans code LCSC'))
+            results.append((refs_str, qty, value, mpn, '—', '—', '—', 'Sans code LCSC'))
             continue
 
         cached = code in _STOCK_CACHE
@@ -231,7 +231,7 @@ def main():
 
         if info is None:
             api_err_items.append((refs_str, code, value))
-            results.append((refs_str, qty, value, mpn, f'[{code}](https://www.lcsc.com/product-detail/{code}.html)', '?', '?', '⚠️ API indisponible'))
+            results.append((refs_str, qty, value, mpn, f'[{code}](https://www.lcsc.com/product-detail/{code}.html)', '?', '?', 'API indisponible'))
             continue
 
         stock = info['stock']
@@ -243,15 +243,15 @@ def main():
                 extended_count += 1
 
         if is_dnp:
-            status = f'⚪ DNP ({stock:,})'
+            status = f'DNP ({stock:,})'
         elif stock == 0:
-            status = '🔴 **RUPTURE (0)**'
+            status = '**RUPTURE (0)**'
             oos_items.append((refs_str, code, value, mpn))
         elif stock < args.low_threshold:
-            status = f'⚠️ Stock faible ({stock:,})'
+            status = f'Stock faible ({stock:,})'
             low_items.append((refs_str, code, value, mpn, stock))
         else:
-            status = '✅ En stock'
+            status = 'En stock'
 
         results.append((
             refs_str,
@@ -268,10 +268,10 @@ def main():
     ok_lines = total_bom_lines - len(oos_items) - len(low_items) - len(no_lcsc_items) - len(api_err_items)
 
     md_lines = [
-        '## 📦 Statut BOM & Stock JLCPCB / LCSC',
+        '## Statut BOM & Stock JLCPCB / LCSC',
         '',
         f'- **Lignes BOM actives** : `{total_bom_lines}` (`{basic_count}` Basic · `{extended_count}` Extended/LCSC · `{len(no_lcsc_items)}` sans code LCSC)',
-        f'- **Disponibilité** : ✅ `{ok_lines}` en stock · ⚠️ `{len(low_items)}` stock faible (`< {args.low_threshold}`) · 🔴 `{len(oos_items)}` en rupture',
+        f'- **Disponibilité** : `{ok_lines}` en stock · `{len(low_items)}` stock faible (`< {args.low_threshold}`) · `{len(oos_items)}` en rupture',
         '',
         '| Réfs | Qté | Valeur | MPN (LCSC/JLCPCB) | LCSC | Type | Stock | Statut |',
         '| :--- | :---: | :--- | :--- | :---: | :---: | :---: | :--- |',

@@ -158,13 +158,32 @@ def render_html(project_name, repo, sha, site_dir, stock_md):
         else ""
     )
 
+    def format_status_cell(cell_html):
+        plain = re.sub(r"<[^>]+>", "", cell_html).strip()
+        if plain == "En stock":
+            cls = "badge badge-ok"
+        elif plain.startswith("RUPTURE"):
+            cls = "badge badge-err"
+        elif plain.startswith("Stock faible") or plain.startswith("API"):
+            cls = "badge badge-warn"
+        else:
+            cls = "badge badge-muted"
+        return f'<span class="{cls}">{cell_html}</span>'
+
     stock_html = ""
     if headers and rows:
         bullet_html = "".join(f"<li>{b}</li>" for b in bullets)
         th_html = "".join(f"<th>{h}</th>" for h in headers)
-        tr_html = "".join(
-            "<tr>" + "".join(f"<td>{c}</td>" for c in r) + "</tr>" for r in rows
-        )
+        tr_parts = []
+        for r in rows:
+            tds = []
+            for idx, c in enumerate(r):
+                if idx == len(r) - 1:
+                    tds.append(f"<td>{format_status_cell(c)}</td>")
+                else:
+                    tds.append(f"<td>{c}</td>")
+            tr_parts.append("<tr>" + "".join(tds) + "</tr>")
+        tr_html = "".join(tr_parts)
         stock_html = (
             f"<section><h2>Statut BOM &amp; Stock JLCPCB / LCSC</h2>"
             f'<ul class="summary-list">{bullet_html}</ul>'
@@ -266,6 +285,18 @@ def render_html(project_name, repo, sha, site_dir, stock_md):
     th, td {{ padding: 0.55rem 0.75rem; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }}
     th {{ background: rgba(255,255,255,0.03); font-weight: 600; }}
     tr:last-child td {{ border-bottom: none; }}
+    .badge {{
+      display: inline-block;
+      padding: 0.15rem 0.55rem;
+      border-radius: 999px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      border: 1px solid transparent;
+    }}
+    .badge-ok {{ color: #3fb950; background: rgba(63,185,80,0.12); border-color: rgba(63,185,80,0.35); }}
+    .badge-warn {{ color: #d29922; background: rgba(210,153,34,0.12); border-color: rgba(210,153,34,0.35); }}
+    .badge-err {{ color: #f85149; background: rgba(248,81,73,0.14); border-color: rgba(248,81,73,0.4); }}
+    .badge-muted {{ color: var(--muted); background: rgba(139,148,158,0.12); border-color: rgba(139,148,158,0.3); }}
   </style>
 </head>
 <body>

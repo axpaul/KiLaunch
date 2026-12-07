@@ -114,7 +114,7 @@ jobs:
 
           err_types = Counter(v.get('type') for v in errors)
           lines = [
-              '## 🔍 KiCad 10 DRC Summary',
+              '## KiCad 10 DRC Summary',
               '',
               f'- **DRC Errors**: `{len(errors)}`',
               f'- **DRC Warnings**: `{len(warnings)}`',
