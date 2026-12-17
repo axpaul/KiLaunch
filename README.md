@@ -124,3 +124,10 @@ python3 scripts/check_lcsc_stock.py --project-dir /chemin/vers/mon-projet
 # Générer un rapport Markdown + mode strict
 python3 scripts/check_lcsc_stock.py --project-dir /chemin/vers/mon-projet --fail-on-oos --summary-file stock.md
 ```
+
+---
+
+## Plan de développement
+
+Voir [`ROADMAP.md`](ROADMAP.md) pour les prochaines évolutions planifiées et le suivi des tâches.
+
