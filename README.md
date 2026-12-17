@@ -4,10 +4,11 @@ Pipeline **CI/CD matérielle réutilisable** pour projets **KiCad 10** sur GitHu
 
 Au lieu de dupliquer les fichiers KiBot, scripts Python et workflows dans chaque carte électronique, **KiLaunch** centralise toute la chaîne en un seul dépôt :
 
-- **Contrôles automatiques** : ERC schéma (bloquant) + rapport DRC PCB dans le *Job Summary*.
-- **Exports de fabrication (KiBot / KiCad 10)** : schéma PDF, **iBoM interactive**, BOM ingénierie CSV/HTML, pack **JLCPCB** (Gerbers + Drill `.zip`, BOM LCSC, CPL avec rotations), modèle **STEP 3D** et rendus **PNG Top/Bottom**.
-- **Suivi live du stock JLCPCB / LCSC** : interroge les APIs publiques à chaque commit et chaque lundi à 8h UTC.
-- **Portail public GitHub Pages** *(sur `main`)* : rend l'iBoM interactive, le schéma PDF, les rendus 3D, le stock et les Gerbers accessibles à **tout le monde sans compte GitHub** (`https://<user>.github.io/<repo>/`).
+- **Contrôles automatiques** : ERC schéma (bloquant) + rapport DRC PCB analysé par [`scripts/drc_summary.py`](scripts/drc_summary.py) dans le *Job Summary*.
+- **Exports de fabrication (KiBot / KiCad 10)** : schéma PDF, **iBoM interactive**, BOM ingénierie CSV/HTML, pack **JLCPCB** (Gerbers + Drill `.zip`, BOM LCSC, CPL avec rotations), paniers CSV **Mouser / DigiKey**, modèle **STEP 3D** et rendus **PNG Top/Bottom**.
+- **Sourcing multi-fournisseurs & estimation des coûts JLCPCB** : interroge **JLCPCB / LCSC** (sans clé) et, si les secrets sont configurés, **Mouser**, **DigiKey** et **Octopart (Nexar)** ; estime le coût BOM + PCB + assemblage SMT pour plusieurs quantités (`5, 10, 50`).
+- **Pack d'artefacts IA / RAG (`AI-Review/`)** : génère automatiquement des dossiers Markdown synthétiques, netlist XML normalisée, résumés ERC/DRC, coûts DFM, `manifest.json` et `chunks.jsonl` pré-découpé pour faciliter la revue technique par une IA.
+- **Portail public GitHub Pages** *(sur `main`)* : rend l'iBoM interactive, le schéma PDF, le statut DRC, les rendus 3D, le stock, les coûts estimés, le pack IA/RAG et les Gerbers accessibles à **tout le monde sans compte GitHub** (`https://<user>.github.io/<repo>/`).
 - **GitHub Releases automatiques** *(sur tag `v*`)* : archive de façon permanente les fichiers figés de fabrication pour chaque révision matérielle.
 
 ---
@@ -16,21 +17,25 @@ Au lieu de dupliquer les fichiers KiBot, scripts Python et workflows dans chaque
 
 ```text
 Ton dépôt matériel (ex: Avionic-Mastodonte)
-└── .github/workflows/kibot.yml   (~25 lignes : appelle KiLaunch)
+└── .github/workflows/kibot.yml   (~30 lignes : appelle KiLaunch)
                 │
                 ▼  uses: axpaul/KiLaunch/.github/workflows/kicad10-ci.yml@v1
-┌──────────────────────────────────────────────────────────────────────┐
-│  axpaul/KiLaunch                                                     │
-│  ├── .github/workflows/kicad10-ci.yml   (Workflow réutilisable)      │
-│  ├── kibot/kibot-4layer.yaml            (Config KiBot 4 couches)     │
-│  ├── kibot/kibot-2layer.yaml            (Config KiBot 2 couches)     │
-│  ├── scripts/check_lcsc_stock.py        (Stock live JLCPCB / LCSC)   │
-│  └── scripts/build_pages_site.py        (Générateur portail Pages)   │
-└──────────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────────┐
+│  axpaul/KiLaunch                                                         │
+│  ├── .github/workflows/kicad10-ci.yml   (Workflow réutilisable, 0 inline)│
+│  ├── .github/workflows/test.yml         (Tests unitaires internes)       │
+│  ├── kibot/kibot-4layer.yaml            (Config KiBot 4 couches)         │
+│  ├── kibot/kibot-2layer.yaml            (Config KiBot 2 couches)         │
+│  ├── scripts/drc_summary.py             (Analyse DRC JSON -> MD/JSON)    │
+│  ├── scripts/check_lcsc_stock.py        (Sourcing & coûts JLCPCB)        │
+│  ├── scripts/suppliers/                 (JLCPCB, Mouser, DigiKey, Nexar) │
+│  ├── scripts/build_ai_context.py        (Générateur pack IA / RAG)       │
+│  └── scripts/build_pages_site.py        (Générateur portail Pages)       │
+└──────────────────────────────────────────────────────────────────────────┘
         │                        │                        │
         ▼                        ▼                        ▼
   Artefacts CI           GitHub Pages (main)       GitHub Release (v*)
-  (30 jours)             Portail public 1-clic     Pack fab permanent
+  (Build, Stock, AI)     Portail public 1-clic     Pack fab permanent
 ```
 
 ---
@@ -64,41 +69,77 @@ jobs:
     uses: axpaul/KiLaunch/.github/workflows/kicad10-ci.yml@v1
     with:
       project_name: BR-Motor
+      providers: auto
+      cost_quantities: '5,10,50'
+      generate_ai_context: true
       publish_pages: true
       publish_release: true
       kilaunch_ref: v1
+    # Optionnel : décommenter pour activer Mouser / DigiKey / Octopart via Secrets GitHub
+    # secrets: inherit
 ```
 
 ### Étape 2 — Activer GitHub Pages (1 seule fois par dépôt)
 
 Dans ton dépôt matériel sur GitHub :
-**Settings → Pages → Build and deployment → Source → `GitHub Actions`**.
+**Settings -> Pages -> Build and deployment -> Source -> `GitHub Actions`**.
 
 Au prochain push sur `main`, le portail public sera déployé sur :
 `https://<ton-compte>.github.io/<ton-repo>/`
 
 ---
 
-## Paramètres disponibles (`with:`)
+## Paramètres (`with:`) et Secrets optionnels (`secrets:`)
+
+### Paramètres (`with:`)
 
 | Paramètre | Défaut | Description |
 | :--- | :---: | :--- |
 | `project_name` | *(requis)* | Nom de base des fichiers `<project_name>.kicad_sch` et `.kicad_pcb` |
 | `layers` | `'auto'` | `'auto'` (détecte `In1.Cu` dans le `.kicad_pcb`), `'2'` ou `'4'` |
 | `strict_drc` | `false` | `true` pour faire échouer la CI s'il reste des erreurs DRC / ratsnest |
+| `providers` | `'auto'` | `'auto'` (JLCPCB + fournisseurs dont les secrets sont définis) ou liste (`jlcpcb,mouser,digikey,octopart`) |
+| `cost_quantities` | `'5,10,50'` | Quantités de cartes pour l'estimation des coûts JLCPCB |
 | `low_stock_threshold` | `500` | Seuil d'avertissement stock faible JLCPCB / LCSC |
 | `fail_on_oos` | `false` | `true` pour bloquer la CI si un composant monté est à `0` en stock |
+| `generate_ai_context` | `true` | Génère l'artefact `AI-Review/` (Markdown, JSON, `chunks.jsonl`, ZIP) |
 | `publish_pages` | `true` | Déploie le portail statique public sur GitHub Pages (sur `main`) |
 | `publish_release` | `true` | Crée/met à jour une GitHub Release lors d'un tag `v*` |
 | `kilaunch_ref` | `'main'` | Branche ou tag de `KiLaunch` utilisé pour les scripts & configs (ex. `v1`) |
+
+### Secrets optionnels (multi-fournisseurs)
+
+À définir dans **Settings -> Secrets and variables -> Actions** du dépôt matériel (avec `secrets: inherit`) :
+
+| Secret | Fournisseur | Notes |
+| :--- | :--- | :--- |
+| `MOUSER_API_KEY` | Mouser Search API v1 | Clé gratuite sur compte Mouser |
+| `DIGIKEY_CLIENT_ID` / `DIGIKEY_CLIENT_SECRET` | DigiKey API v4 | OAuth2 Client Credentials |
+| `NEXAR_CLIENT_ID` / `NEXAR_CLIENT_SECRET` | Octopart / Nexar GraphQL | Agrégateur multi-distributeurs (quota gratuit limité) |
 
 > **Surcharge locale :** si ton dépôt matériel possède son propre fichier `.kibot/kibot.yaml`, KiLaunch l'utilise automatiquement à la place de la config centrale.
 
 ---
 
+## Pack d'artefacts IA / RAG (`build/AI-Review/`)
+
+À chaque exécution CI (lorsque `generate_ai_context: true`), KiLaunch publie un artefact `<project_name>-ai-review` (ainsi qu'une archive `<project_name>-ai-review.zip`) optimisé pour la revue technique par une IA ou l'indexation RAG :
+
+| Fichier | Rôle |
+| :--- | :--- |
+| `manifest.json` | Métadonnées projet, métriques clés (couches, dimensions, ERC/DRC, ruptures, coût estimé) et index des fichiers |
+| `00_overview.md` | Dossier synthétique (feuilles, PCB, notes extraites des schémas, datasheets, guide de revue) |
+| `01_bom_sourcing.md` + `bom_sourcing.json` | BOM complète, stock/prix/cycle de vie multi-fournisseurs, DNP et lint de propriétés |
+| `02_netlist_topology.md` + `netlist.json` | Netlist XML nettoyée : rails d'alimentation, bus (I2C/SPI/UART/CAN/USB), nets à 1 broche et connectivité par composant |
+| `03_erc_drc_findings.md` + `erc_drc.json` | Synthèse structurée des erreurs/warnings ERC & DRC et éléments ratsnest |
+| `04_pcb_dfm_cost.md` | Géométrie PCB, faces SMD/THT, audit des composants Extended et estimation des coûts JLCPCB |
+| `chunks.jsonl` | Chunks JSONL pré-découpés (`id`, `source_file`, `title`, `metadata`, `text`) prêts pour ingestion RAG |
+
+---
+
 ## Convention des champs symboles KiCad 10
 
-Pour tirer parti du BOM automatique, de la fabrication JLCPCB et du suivi de stock, chaque symbole placé dans les `.kicad_sch` utilise les 8 propriétés standard :
+Pour tirer parti du BOM automatique, de la fabrication JLCPCB et du suivi multi-fournisseurs, chaque symbole placé dans les `.kicad_sch` utilise les 8 propriétés standard (+ `Mouser` / `DigiKey` optionnelles) :
 
 | Propriété | Exemple | Rôle |
 | :--- | :--- | :--- |
@@ -110,6 +151,8 @@ Pour tirer parti du BOM automatique, de la fabrication JLCPCB et du suivi de sto
 | `Manufacturer` | `UNI-ROYAL` | Fabricant |
 | `MPN` | `0603WAF1002T5E` | Référence fabricant exacte |
 | `LCSC` | `C25804` *(ou vide si hors LCSC)* | Code JLCPCB / LCSC |
+| `Mouser` *(optionnel)* | `603-RC0603FR-0710KL` | Référence Mouser (sinon recherche par `MPN`) |
+| `DigiKey` *(optionnel)* | `497-STM32G431CBU6-ND` | Référence DigiKey (sinon recherche par `MPN`) |
 
 Les composants non montés utilisent le flag natif KiCad **`(dnp yes)`** et les éléments purement PCB (jumpers, trous de fixation) **`(in_bom no)`**.
 
@@ -118,11 +161,31 @@ Les composants non montés utilisent le flag natif KiCad **`(dnp yes)`** et les 
 ## Utilisation en local (sans GitHub Actions)
 
 ```bash
-# Vérifier le stock JLCPCB / LCSC d'un projet KiCad en local
-python3 scripts/check_lcsc_stock.py --project-dir /chemin/vers/mon-projet
+# Vérifier le stock, les coûts JLCPCB et exporter les paniers Mouser/DigiKey
+python3 scripts/check_lcsc_stock.py \
+  --project-dir /chemin/vers/mon-projet \
+  --providers auto \
+  --quantities 5,10,50 \
+  --summary-file build/Reports/lcsc_stock_report.md \
+  --json-out build/Reports/bom_sourcing.json \
+  --export-carts-dir build/BOM/Carts
 
-# Générer un rapport Markdown + mode strict
-python3 scripts/check_lcsc_stock.py --project-dir /chemin/vers/mon-projet --fail-on-oos --summary-file stock.md
+# Analyser un rapport DRC JSON KiCad 10
+python3 scripts/drc_summary.py \
+  --drc-json build/Reports/drc.json \
+  --summary-file build/Reports/drc_summary.md \
+  --json-out build/Reports/drc_summary.json
+
+# Générer le pack d'analyse IA / RAG
+python3 scripts/build_ai_context.py \
+  --project-dir /chemin/vers/mon-projet \
+  --build-dir build \
+  --output-dir build/AI-Review \
+  --project-name MonProjet \
+  --zip-out build/AI-Review/MonProjet-ai-review.zip
+
+# Lancer la suite de tests unitaires KiLaunch
+python3 -m unittest discover -s tests -p "test_*.py" -v
 ```
 
 ---
@@ -130,4 +193,3 @@ python3 scripts/check_lcsc_stock.py --project-dir /chemin/vers/mon-projet --fail
 ## Plan de développement
 
 Voir [`ROADMAP.md`](ROADMAP.md) pour les prochaines évolutions planifiées et le suivi des tâches.
-

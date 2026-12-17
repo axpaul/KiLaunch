@@ -1,0 +1,183 @@
+"""Unit tests for scripts/build_ai_context.py and scripts/build_pages_site.py."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+import build_ai_context  # noqa: E402
+import build_pages_site  # noqa: E402
+
+
+SAMPLE_NETLIST_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<export version="E">
+  <components>
+    <comp ref="U1">
+      <value>STM32G431</value>
+      <footprint>Package_QFP:LQFP-48</footprint>
+      <libsource lib="MCU" part="STM32G431"/>
+    </comp>
+    <comp ref="R1">
+      <value>4.7k</value>
+      <footprint>Resistor_SMD:R_0603</footprint>
+      <libsource lib="Device" part="R"/>
+    </comp>
+  </components>
+  <nets>
+    <net code="1" name="+3V3">
+      <node ref="U1" pin="1" pinfunction="VDD" pintype="power_in"/>
+      <node ref="R1" pin="1" pintype="passive"/>
+    </net>
+    <net code="2" name="/I2C1_SDA">
+      <node ref="U1" pin="10" pinfunction="PB7" pintype="bidirectional"/>
+      <node ref="R1" pin="2" pintype="passive"/>
+    </net>
+    <net code="3" name="/FLOATING_SIG">
+      <node ref="U1" pin="12" pinfunction="PA0" pintype="bidirectional"/>
+    </net>
+  </nets>
+</export>
+"""
+
+
+class TestAiContextAndPages(unittest.TestCase):
+    def test_build_ai_context_and_pages_portal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj_dir = root / "repo"
+            build_dir = root / "build"
+            reports_dir = build_dir / "Reports"
+            ai_dir = build_dir / "AI-Review"
+            site_dir = root / "_site"
+
+            proj_dir.mkdir()
+            (proj_dir / "Document" / "Datasheet").mkdir(parents=True)
+            (proj_dir / "Document" / "Datasheet" / "STM32G431.pdf").write_bytes(b"%PDF-1.4")
+            reports_dir.mkdir(parents=True)
+            (build_dir / "3D").mkdir(parents=True)
+            (build_dir / "3D" / "Demo-top.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            (build_dir / "BOM" / "Carts").mkdir(parents=True)
+            (build_dir / "BOM" / "Carts" / "mouser-bom.csv").write_text("Mfr. No\nSTM32G431\n", encoding="utf-8")
+
+            (reports_dir / "netlist.xml").write_text(SAMPLE_NETLIST_XML, encoding="utf-8")
+            (reports_dir / "erc.json").write_text(
+                json.dumps({"sheets": [{"path": "/", "violations": []}]}),
+                encoding="utf-8",
+            )
+            (reports_dir / "drc.json").write_text(
+                json.dumps(
+                    {
+                        "violations": [
+                            {"type": "clearance", "severity": "error", "description": "Pad clearance", "items": []}
+                        ],
+                        "unconnected_items": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (reports_dir / "drc_summary.json").write_text(
+                json.dumps({"counts": {"errors": 1, "warnings": 0, "unconnected_items": 0}}),
+                encoding="utf-8",
+            )
+            (reports_dir / "bom_sourcing.json").write_text(
+                json.dumps(
+                    {
+                        "providers": ["jlcpcb"],
+                        "summary": {"active_bom_lines": 2, "basic_count": 1, "extended_count": 1, "oos_count": 0},
+                        "pcb_specs": {
+                            "width_mm": 80.0,
+                            "height_mm": 50.0,
+                            "copper_layers": 4,
+                            "smd_top_count": 2,
+                            "smd_bottom_count": 0,
+                            "tht_count": 0,
+                        },
+                        "cost_estimates": [
+                            {
+                                "board_qty": 5,
+                                "bom_parts_usd": 12.5,
+                                "extended_parts_count": 1,
+                                "extended_fee_usd": 3.0,
+                                "pcb_fab_usd": 7.0,
+                                "pcba_setup_usd": 9.5,
+                                "pcba_assembly_usd": 0.05,
+                                "total_usd": 32.05,
+                                "per_board_usd": 6.41,
+                            }
+                        ],
+                        "lines": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            stock_md = reports_dir / "lcsc_stock_report.md"
+            stock_md.write_text(
+                "## Statut BOM\n\n- **Lignes BOM actives** : `2`\n\n| Réfs | Statut |\n| :--- | :--- |\n| `R1` | En stock |\n",
+                encoding="utf-8",
+            )
+
+            zip_path = ai_dir / "Demo-ai-review.zip"
+            manifest = build_ai_context.build_ai_context_pack(
+                project_dir=proj_dir,
+                build_dir=build_dir,
+                output_dir=ai_dir,
+                project_name="Demo",
+                repo="axpaul/Demo",
+                sha="abcdef1234567",
+                zip_out=zip_path,
+            )
+
+            self.assertEqual(manifest["metrics"]["drc_errors"], 1)
+            self.assertGreater(manifest["metrics"]["rag_chunks_count"], 0)
+            self.assertTrue((ai_dir / "manifest.json").is_file())
+            self.assertTrue((ai_dir / "00_overview.md").is_file())
+            self.assertTrue((ai_dir / "02_netlist_topology.md").is_file())
+            self.assertTrue((ai_dir / "chunks.jsonl").is_file())
+            self.assertTrue(zip_path.is_file())
+
+            # Verify netlist classification caught power rail, I2C bus, and single-pin net
+            netlist_md = (ai_dir / "02_netlist_topology.md").read_text(encoding="utf-8")
+            self.assertIn("+3V3", netlist_md)
+            self.assertIn("/I2C1_SDA", netlist_md)
+            self.assertIn("/FLOATING_SIG", netlist_md)
+
+            # Verify valid JSONL chunks
+            chunks = [
+                json.loads(line)
+                for line in (ai_dir / "chunks.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertTrue(all("id" in c and "text" in c and "metadata" in c for c in chunks))
+
+            # Verify ZIP archive contains AI-Review files
+            with zipfile.ZipFile(zip_path) as zf:
+                names = set(zf.namelist())
+                self.assertIn("AI-Review/manifest.json", names)
+                self.assertIn("AI-Review/chunks.jsonl", names)
+                self.assertIn("AI-Review/00_overview.md", names)
+
+            # Build GitHub Pages portal and verify DRC, cost, Mouser cart, and AI pack appear
+            build_pages_site.copy_tree_contents(str(build_dir), str(site_dir))
+            html_out = build_pages_site.render_html(
+                "Demo",
+                "axpaul/Demo",
+                "abcdef1234567",
+                str(site_dir),
+                str(stock_md),
+            )
+            self.assertIn("Contrôle DRC PCB", html_out)
+            self.assertIn("Estimation des coûts JLCPCB", html_out)
+            self.assertIn("Pack d'analyse IA / RAG", html_out)
+            self.assertIn("Demo-ai-review.zip", html_out)
+            self.assertIn("mouser-bom.csv", html_out)
+
+
+if __name__ == "__main__":
+    unittest.main()

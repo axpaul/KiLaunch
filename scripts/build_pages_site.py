@@ -16,6 +16,7 @@ Usage:
 import argparse
 import datetime
 import html
+import json
 import os
 import re
 import shutil
@@ -63,7 +64,7 @@ def md_inline_to_html(text):
 
 
 def parse_stock_markdown(md_path):
-    """Parse summary bullets and Markdown table from check_lcsc_stock.py output."""
+    """Parse summary bullets and Markdown tables from check_lcsc_stock.py output."""
     if not md_path or not os.path.isfile(md_path):
         return [], [], []
     with open(md_path, "r", encoding="utf-8") as f:
@@ -72,7 +73,13 @@ def parse_stock_markdown(md_path):
     bullets = []
     headers = []
     rows = []
+    in_cost_section = False
     for ln in lines:
+        if ln.startswith("### "):
+            in_cost_section = True
+            continue
+        if in_cost_section:
+            continue
         if ln.startswith("- "):
             bullets.append(md_inline_to_html(ln[2:]))
         elif ln.startswith("|") and ln.endswith("|"):
@@ -86,7 +93,17 @@ def parse_stock_markdown(md_path):
     return bullets, headers, rows
 
 
-def render_html(project_name, repo, sha, site_dir, stock_md):
+def load_json_optional(path):
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def render_html(project_name, repo, sha, site_dir, stock_md, drc_json_path="", sourcing_json_path=""):
     ibom = find_by_suffix(site_dir, "BOM", "-ibom.html")
     sch_pdf = find_by_suffix(site_dir, "Schematic", "-schematic.pdf")
     gerbers_zip = find_by_suffix(site_dir, "JLCPCB", "-JLCPCB-Gerbers.zip")
@@ -94,11 +111,24 @@ def render_html(project_name, repo, sha, site_dir, stock_md):
     jlc_cpl = find_by_suffix(site_dir, "JLCPCB", "-JLCPCB-CPL.csv")
     bom_html = find_by_suffix(site_dir, "BOM", "-bom.html")
     bom_csv = find_by_suffix(site_dir, "BOM", "-bom.csv")
+    mouser_csv = find_first(site_dir, ["BOM/Carts/mouser-bom.csv"])
+    digikey_csv = find_first(site_dir, ["BOM/Carts/digikey-bom.csv"])
     step_3d = find_by_suffix(site_dir, "3D", ".step")
     top_png = find_by_suffix(site_dir, "3D", "-top.png")
     bot_png = find_by_suffix(site_dir, "3D", "-bottom.png")
+    ai_zip = find_by_suffix(site_dir, "AI-Review", "-ai-review.zip")
+    ai_overview = find_first(site_dir, ["AI-Review/00_overview.md"])
+    ai_manifest = find_first(site_dir, ["AI-Review/manifest.json"])
+    ai_chunks = find_first(site_dir, ["AI-Review/chunks.jsonl"])
 
     bullets, headers, rows = parse_stock_markdown(stock_md)
+    drc_data = load_json_optional(
+        drc_json_path or os.path.join(site_dir, "Reports", "drc_summary.json")
+    )
+    sourcing_data = load_json_optional(
+        sourcing_json_path or os.path.join(site_dir, "Reports", "bom_sourcing.json")
+    )
+
     built_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     short_sha = sha[:7] if sha else ""
     repo_url = f"https://github.com/{repo}" if repo else ""
@@ -116,6 +146,7 @@ def render_html(project_name, repo, sha, site_dir, stock_md):
             action_btn(sch_pdf, "Schéma PDF"),
             action_btn(gerbers_zip, "Gerbers JLCPCB (.zip)"),
             action_btn(step_3d, "Modèle 3D (.step)"),
+            action_btn(ai_zip or ai_overview, "Pack revue IA / RAG"),
         ]
         if b
     )
@@ -145,6 +176,8 @@ def render_html(project_name, repo, sha, site_dir, stock_md):
         ("Pack Gerbers + Drill JLCPCB (ZIP)", gerbers_zip),
         ("BOM assemblage JLCPCB (CSV)", jlc_bom),
         ("Pick & Place CPL JLCPCB (CSV)", jlc_cpl),
+        ("Panier BOM Mouser (CSV)", mouser_csv),
+        ("Panier BOM DigiKey (CSV)", digikey_csv),
         ("Modèle 3D mécanique (STEP)", step_3d),
     ]
     dl_items = "".join(
@@ -158,13 +191,83 @@ def render_html(project_name, repo, sha, site_dir, stock_md):
         else ""
     )
 
+    ai_links = [
+        ("Archive complète revue IA / RAG (ZIP)", ai_zip),
+        ("Dossier de synthèse (Markdown)", ai_overview),
+        ("Manifeste structuré (JSON)", ai_manifest),
+        ("Chunks RAG pré-découpés (JSONL)", ai_chunks),
+    ]
+    ai_items = "".join(
+        f'<li><a href="{html.escape(path)}">{html.escape(label)}</a> <code>{html.escape(path)}</code></li>'
+        for label, path in ai_links
+        if path
+    )
+    ai_html = (
+        f'<section><h2>Pack d\'analyse IA / RAG</h2><ul class="file-list">{ai_items}</ul></section>'
+        if ai_items
+        else ""
+    )
+
+    drc_html = ""
+    if isinstance(drc_data, dict) and isinstance(drc_data.get("counts"), dict):
+        counts = drc_data["counts"]
+        errs = int(counts.get("errors", 0))
+        warns = int(counts.get("warnings", 0))
+        unconn = int(counts.get("unconnected_items", 0))
+        status_cls = "badge-ok" if (errs == 0 and unconn == 0) else "badge-err"
+        status_lbl = "Conforme" if (errs == 0 and unconn == 0) else "Actions requises"
+        drc_html = (
+            "<section><h2>Contrôle DRC PCB</h2>"
+            f'<ul class="summary-list">'
+            f'<li>Statut : <span class="badge {status_cls}">{status_lbl}</span></li>'
+            f"<li><strong>Erreurs DRC</strong> : <code>{errs}</code> · "
+            f"<strong>Warnings</strong> : <code>{warns}</code> · "
+            f"<strong>Ratsnest (non connectés)</strong> : <code>{unconn}</code></li>"
+            "</ul></section>"
+        )
+
+    cost_html = ""
+    if isinstance(sourcing_data, dict) and sourcing_data.get("cost_estimates"):
+        est_rows = []
+        for est in sourcing_data["cost_estimates"]:
+            setup_asm = float(est.get("pcba_setup_usd", 0.0)) + float(est.get("pcba_assembly_usd", 0.0))
+            est_rows.append(
+                "<tr>"
+                f"<td><code>{est['board_qty']}</code></td>"
+                f"<td><code>${est['bom_parts_usd']:.2f}</code></td>"
+                f"<td><code>${est['extended_fee_usd']:.2f}</code> ({est['extended_parts_count']})</td>"
+                f"<td><code>${est['pcb_fab_usd']:.2f}</code></td>"
+                f"<td><code>${setup_asm:.2f}</code></td>"
+                f"<td><strong><code>${est['total_usd']:.2f}</code></strong></td>"
+                f"<td><strong><code>${est['per_board_usd']:.2f}</code></strong></td>"
+                "</tr>"
+            )
+        pcb_line = ""
+        ps = sourcing_data.get("pcb_specs")
+        if isinstance(ps, dict):
+            pcb_line = (
+                f'<ul class="summary-list"><li><strong>PCB détecté</strong> : '
+                f'<code>{ps.get("width_mm", 0)} x {ps.get("height_mm", 0)} mm</code> · '
+                f'<code>{ps.get("copper_layers", 2)}</code> couches · '
+                f'<code>{ps.get("smd_top_count", 0)}</code> SMD Top / '
+                f'<code>{ps.get("smd_bottom_count", 0)}</code> SMD Bottom</li></ul>'
+            )
+        cost_html = (
+            "<section><h2>Estimation des coûts JLCPCB (USD)</h2>"
+            f"{pcb_line}"
+            '<div class="table-wrap"><table><thead><tr>'
+            "<th>Qté cartes</th><th>Composants BOM</th><th>Frais Extended</th>"
+            "<th>PCB nu (est.)</th><th>Setup + Assemblage</th><th>Total lot</th><th>Prix / carte</th>"
+            f'</tr></thead><tbody>{"".join(est_rows)}</tbody></table></div></section>'
+        )
+
     def format_status_cell(cell_html):
         plain = re.sub(r"<[^>]+>", "", cell_html).strip()
         if plain == "En stock":
             cls = "badge badge-ok"
         elif plain.startswith("RUPTURE"):
             cls = "badge badge-err"
-        elif plain.startswith("Stock faible") or plain.startswith("API"):
+        elif plain.startswith("Stock faible") or plain.startswith("API") or "NRND" in plain or "Obsolete" in plain:
             cls = "badge badge-warn"
         else:
             cls = "badge badge-muted"
@@ -185,7 +288,7 @@ def render_html(project_name, repo, sha, site_dir, stock_md):
             tr_parts.append("<tr>" + "".join(tds) + "</tr>")
         tr_html = "".join(tr_parts)
         stock_html = (
-            f"<section><h2>Statut BOM &amp; Stock JLCPCB / LCSC</h2>"
+            f"<section><h2>Statut BOM &amp; Stock Multi-Fournisseurs</h2>"
             f'<ul class="summary-list">{bullet_html}</ul>'
             f'<div class="table-wrap"><table><thead><tr>{th_html}</tr></thead>'
             f"<tbody>{tr_html}</tbody></table></div></section>"
@@ -307,7 +410,10 @@ def render_html(project_name, repo, sha, site_dir, stock_md):
       <div class="actions">{buttons_html}</div>
     </header>
     {renders_html}
+    {drc_html}
     {downloads_html}
+    {ai_html}
+    {cost_html}
     {stock_html}
   </main>
 </body>
@@ -319,6 +425,8 @@ def main():
     parser = argparse.ArgumentParser(description="Build static GitHub Pages portal from KiBot outputs.")
     parser.add_argument("--build-dir", required=True, help="Directory containing KiBot outputs")
     parser.add_argument("--stock-report", default="", help="Path to lcsc_stock_report.md")
+    parser.add_argument("--drc-summary", default="", help="Optional path to drc_summary.json")
+    parser.add_argument("--sourcing-json", default="", help="Optional path to bom_sourcing.json")
     parser.add_argument("--output-dir", required=True, help="Target directory for static site (_site)")
     parser.add_argument("--project-name", required=True, help="KiCad project name")
     parser.add_argument("--repo", default="", help="GitHub repository (owner/repo)")
@@ -330,7 +438,15 @@ def main():
     os.makedirs(args.output_dir, exist_ok=True)
 
     copy_tree_contents(args.build_dir, args.output_dir)
-    page_html = render_html(args.project_name, args.repo, args.sha, args.output_dir, args.stock_report)
+    page_html = render_html(
+        args.project_name,
+        args.repo,
+        args.sha,
+        args.output_dir,
+        args.stock_report,
+        drc_json_path=args.drc_summary,
+        sourcing_json_path=args.sourcing_json,
+    )
 
     with open(os.path.join(args.output_dir, "index.html"), "w", encoding="utf-8") as f:
         f.write(page_html)

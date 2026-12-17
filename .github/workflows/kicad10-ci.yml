@@ -17,6 +17,16 @@ on:
         required: false
         type: boolean
         default: false
+      providers:
+        description: 'Fournisseurs BOM ("auto" ou liste séparée par virgules : jlcpcb,mouser,digikey,octopart)'
+        required: false
+        type: string
+        default: 'auto'
+      cost_quantities:
+        description: 'Quantités de cartes pour l estimation des coûts JLCPCB (ex: "5,10,50")'
+        required: false
+        type: string
+        default: '5,10,50'
       low_stock_threshold:
         description: 'Seuil d alerte stock faible JLCPCB/LCSC'
         required: false
@@ -27,8 +37,13 @@ on:
         required: false
         type: boolean
         default: false
+      generate_ai_context:
+        description: 'Générer l artefact structuré IA / RAG (build/AI-Review/) pour revue matérielle'
+        required: false
+        type: boolean
+        default: true
       publish_pages:
-        description: 'Publier le portail public (iBoM, PDF, rendus 3D, stock, Gerbers) sur GitHub Pages lors d un push sur main'
+        description: 'Publier le portail public (iBoM, PDF, rendus 3D, stock, coûts, pack IA) sur GitHub Pages lors d un push sur main'
         required: false
         type: boolean
         default: true
@@ -42,10 +57,26 @@ on:
         required: false
         type: string
         default: 'main'
+    secrets:
+      MOUSER_API_KEY:
+        description: 'Clé API Mouser Search (optionnelle)'
+        required: false
+      DIGIKEY_CLIENT_ID:
+        description: 'Client ID OAuth2 DigiKey API v4 (optionnel)'
+        required: false
+      DIGIKEY_CLIENT_SECRET:
+        description: 'Client Secret OAuth2 DigiKey API v4 (optionnel)'
+        required: false
+      NEXAR_CLIENT_ID:
+        description: 'Client ID OAuth2 Octopart / Nexar API (optionnel)'
+        required: false
+      NEXAR_CLIENT_SECRET:
+        description: 'Client Secret OAuth2 Octopart / Nexar API (optionnel)'
+        required: false
 
 jobs:
   # ---------------------------------------------------------------------------
-  # 1. ERC + DRC + Exports KiBot (PDF schéma, iBoM, BOM, Pack JLCPCB, STEP, 3D)
+  # 1. ERC + DRC + Netlist + Exports KiBot (PDF, iBoM, BOM, Pack JLCPCB, STEP, 3D)
   # ---------------------------------------------------------------------------
   kibot-ci:
     name: KiCad 10 ERC / DRC & Manufacturing Exports
@@ -97,52 +128,24 @@ jobs:
             -b "${{ inputs.project_name }}.kicad_pcb" \
             -d build
 
-      - name: Run PCB DRC Report & Publish Summary
+      - name: Export Structured ERC, Netlist & DRC Reports
         run: |
           mkdir -p build/Reports
+          kicad-cli sch erc --format json -o build/Reports/erc.json "${{ inputs.project_name }}.kicad_sch" || true
+          kicad-cli sch export netlist --format kicadxml -o build/Reports/netlist.xml "${{ inputs.project_name }}.kicad_sch" || true
           kicad-cli pcb drc --format json -o build/Reports/drc.json "${{ inputs.project_name }}.kicad_pcb" || true
-          python3 - << 'EOF'
-          import json, os
-          from collections import Counter
 
-          with open('build/Reports/drc.json', encoding='utf-8') as f:
-              drc = json.load(f)
-
-          errors = [v for v in drc.get('violations', []) if v.get('severity') == 'error']
-          warnings = [v for v in drc.get('violations', []) if v.get('severity') == 'warning']
-          unconn = drc.get('unconnected_items', [])
-
-          err_types = Counter(v.get('type') for v in errors)
-          lines = [
-              '## KiCad 10 DRC Summary',
-              '',
-              f'- **DRC Errors**: `{len(errors)}`',
-              f'- **DRC Warnings**: `{len(warnings)}`',
-              f'- **Unconnected items (ratsnest)**: `{len(unconn)}`',
-          ]
-          if err_types:
-              lines.append('')
-              lines.append('| Error Type | Count |')
-              lines.append('| :--- | :---: |')
-              for t, c in err_types.most_common():
-                  lines.append(f'| `{t}` | {c} |')
-
-          summary = '\n'.join(lines) + '\n'
-          print(summary)
-          gh_sum = os.environ.get('GITHUB_STEP_SUMMARY')
-          if gh_sum:
-              with open(gh_sum, 'a', encoding='utf-8') as f:
-                  f.write(summary)
-
-          strict = os.environ.get('STRICT_DRC', 'false').lower() == 'true'
-          if strict and (errors or unconn):
-              print('::error::Strict DRC mode enabled and DRC errors or unconnected nets remain.')
-              raise SystemExit(1)
-          elif errors or unconn:
-              print(f'::warning::PCB DRC reported {len(errors)} errors and {len(unconn)} unconnected items.')
-          EOF
-        env:
-          STRICT_DRC: ${{ inputs.strict_drc }}
+      - name: Analyze PCB DRC Report & Publish Summary
+        run: |
+          STRICT_FLAG=""
+          if [ "${{ inputs.strict_drc }}" = "true" ]; then
+            STRICT_FLAG="--strict"
+          fi
+          python3 .kilaunch/scripts/drc_summary.py \
+            --drc-json build/Reports/drc.json \
+            --summary-file build/Reports/drc_summary.md \
+            --json-out build/Reports/drc_summary.json \
+            ${STRICT_FLAG}
 
       - name: Upload Hardware Build Artifacts
         uses: actions/upload-artifact@v4
@@ -152,10 +155,10 @@ jobs:
           retention-days: 30
 
   # ---------------------------------------------------------------------------
-  # 2. Vérification live du stock JLCPCB / LCSC
+  # 2. Vérification live du stock, coûts JLCPCB & sourcing multi-fournisseurs
   # ---------------------------------------------------------------------------
   bom-stock:
-    name: JLCPCB / LCSC Live BOM Stock Check
+    name: Multi-Supplier BOM Stock & JLCPCB Cost Check
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -176,33 +179,105 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Check Live Stock on JLCPCB / LCSC
+      - name: Check Live Stock, Multi-Supplier Quotes & JLCPCB Cost Estimate
+        env:
+          MOUSER_API_KEY: ${{ secrets.MOUSER_API_KEY }}
+          DIGIKEY_CLIENT_ID: ${{ secrets.DIGIKEY_CLIENT_ID }}
+          DIGIKEY_CLIENT_SECRET: ${{ secrets.DIGIKEY_CLIENT_SECRET }}
+          NEXAR_CLIENT_ID: ${{ secrets.NEXAR_CLIENT_ID }}
+          NEXAR_CLIENT_SECRET: ${{ secrets.NEXAR_CLIENT_SECRET }}
         run: |
-          mkdir -p build/Reports
+          mkdir -p sourcing_out/Reports sourcing_out/BOM/Carts
           EXTRA_FLAGS=""
           if [ "${{ inputs.fail_on_oos }}" = "true" ]; then
             EXTRA_FLAGS="--fail-on-oos"
           fi
           python3 .kilaunch/scripts/check_lcsc_stock.py \
             --project-dir . \
+            --pcb-file "${{ inputs.project_name }}.kicad_pcb" \
+            --providers "${{ inputs.providers }}" \
+            --quantities "${{ inputs.cost_quantities }}" \
             --low-threshold "${{ inputs.low_stock_threshold }}" \
-            --summary-file build/Reports/lcsc_stock_report.md \
+            --summary-file sourcing_out/Reports/lcsc_stock_report.md \
+            --json-out sourcing_out/Reports/bom_sourcing.json \
+            --export-carts-dir sourcing_out/BOM/Carts \
             ${EXTRA_FLAGS}
 
-      - name: Upload BOM Stock Report
+      - name: Upload BOM Sourcing & Cost Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.project_name }}-lcsc-stock
-          path: build/Reports/lcsc_stock_report.md
+          path: sourcing_out/
           retention-days: 30
 
   # ---------------------------------------------------------------------------
-  # 3. Portail public GitHub Pages (uniquement sur push/dispatch sur main)
+  # 3. Pack d'artefacts structurés IA / RAG pour revue matérielle
+  # ---------------------------------------------------------------------------
+  ai-review-pack:
+    name: Build AI / RAG Hardware Review Pack
+    needs: [kibot-ci, bom-stock]
+    if: inputs.generate_ai_context
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout caller hardware repository
+        uses: actions/checkout@v4
+
+      - name: Checkout KiLaunch scripts
+        uses: actions/checkout@v4
+        with:
+          repository: axpaul/KiLaunch
+          ref: ${{ inputs.kilaunch_ref }}
+          path: .kilaunch
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Download KiBot build outputs
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.project_name }}-build
+          path: build
+
+      - name: Download BOM sourcing outputs
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.project_name }}-lcsc-stock
+          path: build
+
+      - name: Generate AI / RAG Review Bundle
+        run: |
+          python3 .kilaunch/scripts/build_ai_context.py \
+            --project-dir . \
+            --build-dir build \
+            --output-dir build/AI-Review \
+            --project-name "${{ inputs.project_name }}" \
+            --repo "${{ github.repository }}" \
+            --sha "${{ github.sha }}" \
+            --zip-out "build/AI-Review/${{ inputs.project_name }}-ai-review.zip"
+
+      - name: Upload AI / RAG Review Pack Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.project_name }}-ai-review
+          path: build/AI-Review/
+          retention-days: 30
+
+  # ---------------------------------------------------------------------------
+  # 4. Portail public GitHub Pages (uniquement sur push/dispatch/schedule sur main)
   # ---------------------------------------------------------------------------
   build-pages:
     name: Build Public Portal Artifact
-    needs: [kibot-ci, bom-stock]
+    needs: [kibot-ci, bom-stock, ai-review-pack]
     if: >-
+      always() &&
+      needs.kibot-ci.result == 'success' &&
+      needs.bom-stock.result == 'success' &&
+      (needs.ai-review-pack.result == 'success' || needs.ai-review-pack.result == 'skipped') &&
       inputs.publish_pages &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') &&
       github.ref == 'refs/heads/main'
@@ -226,17 +301,26 @@ jobs:
           name: ${{ inputs.project_name }}-build
           path: build
 
-      - name: Download BOM stock report
+      - name: Download BOM sourcing report
         uses: actions/download-artifact@v4
         with:
           name: ${{ inputs.project_name }}-lcsc-stock
-          path: build/Reports
+          path: build
+
+      - name: Download AI / RAG Review Pack
+        if: inputs.generate_ai_context
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.project_name }}-ai-review
+          path: build/AI-Review
 
       - name: Build static HTML portal (_site)
         run: |
           python3 .kilaunch/scripts/build_pages_site.py \
             --build-dir build \
             --stock-report build/Reports/lcsc_stock_report.md \
+            --drc-summary build/Reports/drc_summary.json \
+            --sourcing-json build/Reports/bom_sourcing.json \
             --output-dir _site \
             --project-name "${{ inputs.project_name }}" \
             --repo "${{ github.repository }}" \
@@ -270,12 +354,18 @@ jobs:
         uses: actions/deploy-pages@v4
 
   # ---------------------------------------------------------------------------
-  # 4. GitHub Release automatique sur tag v* (fichiers figés téléchargeables)
+  # 5. GitHub Release automatique sur tag v* (fichiers figés téléchargeables)
   # ---------------------------------------------------------------------------
   publish-release:
     name: Publish GitHub Release Assets
-    needs: [kibot-ci, bom-stock]
-    if: inputs.publish_release && startsWith(github.ref, 'refs/tags/v')
+    needs: [kibot-ci, bom-stock, ai-review-pack]
+    if: >-
+      always() &&
+      needs.kibot-ci.result == 'success' &&
+      needs.bom-stock.result == 'success' &&
+      (needs.ai-review-pack.result == 'success' || needs.ai-review-pack.result == 'skipped') &&
+      inputs.publish_release &&
+      startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -287,11 +377,18 @@ jobs:
           name: ${{ inputs.project_name }}-build
           path: build
 
-      - name: Download BOM stock report
+      - name: Download BOM sourcing report
         uses: actions/download-artifact@v4
         with:
           name: ${{ inputs.project_name }}-lcsc-stock
-          path: build/Reports
+          path: build
+
+      - name: Download AI / RAG Review Pack
+        if: inputs.generate_ai_context
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.project_name }}-ai-review
+          path: build/AI-Review
 
       - name: Create or update GitHub Release
         env:
@@ -303,11 +400,13 @@ jobs:
             build/Schematic/*-schematic.pdf
             build/BOM/*-ibom.html
             build/BOM/*-bom.csv
+            build/BOM/Carts/*.csv
             build/JLCPCB/*-JLCPCB-Gerbers.zip
             build/JLCPCB/*-JLCPCB-BOM.csv
             build/JLCPCB/*-JLCPCB-CPL.csv
             build/3D/*.step
             build/3D/*.png
+            build/AI-Review/*-ai-review.zip
           )
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "$TAG" "${ASSETS[@]}" --clobber --repo "${{ github.repository }}"
