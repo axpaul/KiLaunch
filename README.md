@@ -79,13 +79,10 @@ jobs:
     # secrets: inherit
 ```
 
-### Étape 2 — Activer GitHub Pages (1 seule fois par dépôt)
+### Étape 2 — Dépôt public vs dépôt privé / confidentiel
 
-Dans ton dépôt matériel sur GitHub :
-**Settings -> Pages -> Build and deployment -> Source -> `GitHub Actions`**.
-
-Au prochain push sur `main`, le portail public sera déployé sur :
-`https://<ton-compte>.github.io/<ton-repo>/`
+- **Dépôt public** : activer GitHub Pages une seule fois dans **Settings -> Pages -> Build and deployment -> Source -> `GitHub Actions`**. Le portail public sera déployé sur `https://<ton-compte>.github.io/<ton-repo>/`.
+- **Dépôt privé ou `confidential: true`** : ne rien activer dans GitHub Pages. KiLaunch détecte automatiquement les dépôts privés (mode *fail-closed*), désactive GitHub Pages et les Releases publiques, n'expose aucun lien externe et laisse l'ensemble des livrables accessibles dans les **artefacts GitHub Actions** du run.
 
 ---
 
@@ -96,16 +93,21 @@ Au prochain push sur `main`, le portail public sera déployé sur :
 | Paramètre | Défaut | Description |
 | :--- | :---: | :--- |
 | `project_name` | *(requis)* | Nom de base des fichiers `<project_name>.kicad_sch` et `.kicad_pcb` |
-| `layers` | `'auto'` | `'auto'` (détecte `In1.Cu` dans le `.kicad_pcb`), `'2'` ou `'4'` |
+| `project_dir` | `'.'` | Sous-dossier contenant le projet KiCad (utile pour mono-repos multi-cartes) |
+| `jlcpcb_assembly_mode` | `'smt'` | `'smt'` (CMS uniquement dans BOM+CPL JLCPCB) ou `'all'` (CMS + traversants THT) |
 | `strict_drc` | `false` | `true` pour faire échouer la CI s'il reste des erreurs DRC / ratsnest |
+| `strict_sync` | `false` | `true` pour faire échouer la CI en cas d'écart Valeur/Empreinte entre SCH et PCB |
 | `providers` | `'auto'` | `'auto'` (JLCPCB + fournisseurs dont les secrets sont définis) ou liste (`jlcpcb,mouser,digikey,octopart`) |
 | `cost_quantities` | `'5,10,50'` | Quantités de cartes pour l'estimation des coûts JLCPCB |
 | `low_stock_threshold` | `500` | Seuil d'avertissement stock faible JLCPCB / LCSC |
 | `fail_on_oos` | `false` | `true` pour bloquer la CI si un composant monté est à `0` en stock |
 | `generate_ai_context` | `true` | Génère l'artefact `AI-Review/` (Markdown, JSON, `chunks.jsonl`, ZIP) |
-| `publish_pages` | `true` | Déploie le portail statique public sur GitHub Pages (sur `main`) |
-| `publish_release` | `true` | Crée/met à jour une GitHub Release lors d'un tag `v*` |
-| `kilaunch_ref` | `'main'` | Branche ou tag de `KiLaunch` utilisé pour les scripts & configs (ex. `v1`) |
+| `confidential` | `false` | `true` pour forcer le mode confidentiel (artefacts Actions uniquement, sans Pages ni Releases) |
+| `publish_pages` | `true` | Déploie le portail statique sur GitHub Pages sur `main` (ignoré automatiquement si dépôt privé ou `confidential=true`) |
+| `publish_release` | `true` | Crée/met à jour une GitHub Release sur tag `v*` (ignoré automatiquement si dépôt privé ou `confidential=true`) |
+| `docker_image` | `ghcr.io/inti-cmnb/kicad10_auto_full:1.9.1` | Image Docker KiCad 10 + KiBot épinglée pour garantir la reproductibilité |
+| `kilaunch_ref` | `'v1'` | Branche ou tag de `KiLaunch` utilisé pour les scripts & configs |
+| `layers` | `'auto'` | *(Déprécié, conservé pour compatibilité)* — toutes les couches cuivre actives (2, 4, 6, 8+) sont exportées via `layers: copper` |
 
 ### Secrets optionnels (multi-fournisseurs)
 
@@ -117,7 +119,9 @@ Au prochain push sur `main`, le portail public sera déployé sur :
 | `DIGIKEY_CLIENT_ID` / `DIGIKEY_CLIENT_SECRET` | DigiKey API v4 | OAuth2 Client Credentials |
 | `NEXAR_CLIENT_ID` / `NEXAR_CLIENT_SECRET` | Octopart / Nexar GraphQL | Agrégateur multi-distributeurs (quota gratuit limité) |
 
-> **Surcharge locale :** si ton dépôt matériel possède son propre fichier `.kibot/kibot.yaml`, KiLaunch l'utilise automatiquement à la place de la config centrale.
+> **Surcharge locale :** si ton dépôt matériel possède `.kibot/kibot.yaml` (à la racine ou dans `<project_dir>/.kibot/kibot.yaml`), KiLaunch l'utilise automatiquement à la place de la config centrale [`kibot/kibot.yaml`](kibot/kibot.yaml).
+
+> **Zones de cuivre :** `check_zone_fills: true` est actif dans [`kibot/kibot.yaml`](kibot/kibot.yaml). Penser à recalculer les zones (touche `B` dans KiCad) avant de committer une modification PCB.
 
 ---
 

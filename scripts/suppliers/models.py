@@ -22,6 +22,7 @@ class Component:
     digikey: str = ""
     dnp: bool = False
     in_bom: bool = True
+    on_board: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

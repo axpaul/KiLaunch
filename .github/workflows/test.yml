@@ -5,13 +5,14 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   python-tests:
-    name: Python Unit Tests
+    name: Python Unit Tests & YAML Lint
     runs-on: ubuntu-latest
 
     steps:
@@ -23,5 +24,89 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: Install PyYAML for config lint
+        run: pip install pyyaml
+
+      - name: Validate YAML syntax
+        run: |
+          python3 - << 'EOF'
+          import yaml
+          for path in (
+              'kibot/kibot.yaml',
+              '.github/workflows/kicad10-ci.yml',
+              '.github/workflows/test.yml',
+              'examples/hardware-ci.yml',
+          ):
+              with open(path, encoding='utf-8') as f:
+                  yaml.safe_load(f)
+              print(f'YAML OK: {path}')
+          EOF
+
       - name: Run unit tests
         run: python3 -m unittest discover -s tests -p "test_*.py" -v
+
+  kibot-integration:
+    name: KiBot Docker Integration (2-Layer SMT & 6-Layer Subdir ALL)
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/inti-cmnb/kicad10_auto_full:1.9.1
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Generate minimal 2-layer and 6-layer KiCad 10 fixture boards
+        run: python3 tests/generate_fixtures.py /tmp/kilaunch_fixtures
+
+      - name: Test 2-layer board in SMT-only mode
+        run: |
+          kibot -c kibot/kibot.yaml \
+            -e /tmp/kilaunch_fixtures/two_layer/Demo2L.kicad_sch \
+            -b /tmp/kilaunch_fixtures/two_layer/Demo2L.kicad_pcb \
+            -d /tmp/out_2l \
+            -i jlcpcb_bom_all jlcpcb_cpl_all step_3d pcb_render_top pcb_render_bottom
+          ls -la /tmp/out_2l/JLCPCB/Gerbers
+          python3 - << 'EOF'
+          import csv, glob, os
+          gerbers = [os.path.basename(p) for p in glob.glob('/tmp/out_2l/JLCPCB/Gerbers/*')]
+          print('2L Gerbers:', sorted(gerbers))
+          assert any(g.lower().endswith('.gtl') or 'F_Cu' in g for g in gerbers), f'Missing F.Cu in {gerbers}'
+          assert any(g.lower().endswith('.gbl') or 'B_Cu' in g for g in gerbers), f'Missing B.Cu in {gerbers}'
+          assert not any(g.lower().endswith('.g1') or 'In1_Cu' in g for g in gerbers), f'Unexpected inner layer in 2L: {gerbers}'
+
+          with open('/tmp/out_2l/JLCPCB/Demo2L-JLCPCB-BOM.csv', encoding='utf-8') as f:
+              bom = list(csv.DictReader(f))
+          with open('/tmp/out_2l/JLCPCB/Demo2L-JLCPCB-CPL.csv', encoding='utf-8') as f:
+              cpl = list(csv.DictReader(f))
+          bom_refs = {r['Designator'] for r in bom}
+          cpl_refs = {r['Designator'] for r in cpl}
+          print('2L SMT BOM refs:', bom_refs, 'CPL refs:', cpl_refs)
+          assert bom_refs == {'R1'}, f'Expected SMT-only R1 in BOM, got {bom_refs}'
+          assert cpl_refs == {'R1'}, f'Expected SMT-only R1 in CPL, got {cpl_refs}'
+          EOF
+
+      - name: Test 6-layer board in subdirectory with SMT+THT (all) mode
+        run: |
+          kibot -c kibot/kibot.yaml \
+            -e /tmp/kilaunch_fixtures/sub/six_layer/Demo6L.kicad_sch \
+            -b /tmp/kilaunch_fixtures/sub/six_layer/Demo6L.kicad_pcb \
+            -d /tmp/out_6l \
+            -i jlcpcb_bom_smt jlcpcb_cpl_smt step_3d pcb_render_top pcb_render_bottom
+          ls -la /tmp/out_6l/JLCPCB/Gerbers
+          python3 - << 'EOF'
+          import csv, glob, os
+          gerbers = [os.path.basename(p) for p in glob.glob('/tmp/out_6l/JLCPCB/Gerbers/*')]
+          print('6L Gerbers:', sorted(gerbers))
+          for ext in ('.gtl', '.g1', '.g2', '.g3', '.g4', '.gbl'):
+              assert any(g.lower().endswith(ext) for g in gerbers), f'Missing {ext} in 6L gerbers: {gerbers}'
+
+          with open('/tmp/out_6l/JLCPCB/Demo6L-JLCPCB-BOM.csv', encoding='utf-8') as f:
+              bom = list(csv.DictReader(f))
+          with open('/tmp/out_6l/JLCPCB/Demo6L-JLCPCB-CPL.csv', encoding='utf-8') as f:
+              cpl = list(csv.DictReader(f))
+          bom_refs = {r['Designator'] for r in bom}
+          cpl_refs = {r['Designator'] for r in cpl}
+          print('6L ALL BOM refs:', bom_refs, 'CPL refs:', cpl_refs)
+          assert bom_refs == {'R1', 'J1'}, f'Expected R1+J1 in ALL BOM, got {bom_refs}'
+          assert cpl_refs == {'R1', 'J1'}, f'Expected R1+J1 in ALL CPL, got {cpl_refs}'
+          EOF

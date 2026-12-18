@@ -4,7 +4,7 @@ kibot:
 preflight:
   erc: true
   drc: false
-  check_zone_fills: false
+  check_zone_fills: true
   ignore_unconnected: true
 
 globals:
@@ -12,8 +12,19 @@ globals:
   field_lcsc_part: LCSC
 
 filters:
-  - name: only_jlc_parts
-    comment: Only include populated parts that have a valid LCSC part code
+  - name: only_jlc_smt
+    comment: Only include populated SMD parts that have a valid LCSC part code
+    type: generic
+    exclude_kicad_dnp: true
+    exclude_not_in_bom: true
+    exclude_not_on_board: true
+    exclude_tht: true
+    include_only:
+      - column: LCSC
+        regex: '^C\d+'
+
+  - name: only_jlc_all
+    comment: Include populated SMD and THT parts that have a valid LCSC part code
     type: generic
     exclude_kicad_dnp: true
     exclude_not_in_bom: true
@@ -42,7 +53,7 @@ outputs:
       dark_mode: true
       show_fabrication: false
 
-  # 3. Complete Engineering BOM (CSV + HTML)
+  # 3. Complete Engineering BOM (CSV + HTML) — always includes SMD + THT
   - name: bom_csv
     comment: Full BOM CSV with Manufacturer, MPN, and LCSC
     type: bom
@@ -92,8 +103,9 @@ outputs:
           name: LCSC
 
   # 4. JLCPCB Fabrication Pack (Gerbers + Excellon Drill + ZIP)
+  # Uses KiBot's native `copper` group to auto-export all active copper layers (2, 4, 6, 8+ layers).
   - name: jlcpcb_gerbers
-    comment: Gerbers for JLCPCB 4-layer fabrication
+    comment: Gerbers for JLCPCB fabrication (auto copper layer count)
     type: gerber
     dir: JLCPCB/Gerbers
     options:
@@ -112,10 +124,7 @@ outputs:
       use_gerber_net_attributes: false
       subtract_mask_from_silk: true
     layers:
-      - F.Cu
-      - In1.Cu
-      - In2.Cu
-      - B.Cu
+      - copper
       - F.Paste
       - B.Paste
       - F.SilkS
@@ -145,15 +154,15 @@ outputs:
         - from_output: jlcpcb_drill
           dest: /
 
-  # 5. JLCPCB SMT Assembly BOM & CPL (Pick-and-Place)
-  - name: jlcpcb_bom
-    comment: JLCPCB SMT Assembly BOM
+  # 5a. JLCPCB Assembly Pack — SMT only (selected when jlcpcb_assembly_mode == 'smt')
+  - name: jlcpcb_bom_smt
+    comment: JLCPCB SMT-only Assembly BOM
     type: bom
     dir: JLCPCB
     options:
       output: '%f-JLCPCB-BOM.csv'
       format: CSV
-      exclude_filter: only_jlc_parts
+      exclude_filter: only_jlc_smt
       group_fields: ['Value', 'Footprint', 'LCSC']
       columns:
         - field: Value
@@ -169,8 +178,8 @@ outputs:
         hide_stats_info: true
         quote_all: true
 
-  - name: jlcpcb_cpl
-    comment: JLCPCB SMT Pick-and-Place (CPL)
+  - name: jlcpcb_cpl_smt
+    comment: JLCPCB SMT-only Pick-and-Place (CPL)
     type: position
     dir: JLCPCB
     options:
@@ -179,7 +188,55 @@ outputs:
       units: millimeters
       separate_files_for_front_and_back: false
       only_smd: true
-      exclude_filter: only_jlc_parts
+      exclude_filter: only_jlc_smt
+      pre_transform: _rot_footprint_jlcpcb
+      columns:
+        - id: Ref
+          name: Designator
+        - id: PosX
+          name: Mid X
+        - id: PosY
+          name: Mid Y
+        - id: Rot
+          name: Rotation
+        - id: Side
+          name: Layer
+
+  # 5b. JLCPCB Assembly Pack — SMT + THT (selected when jlcpcb_assembly_mode == 'all')
+  - name: jlcpcb_bom_all
+    comment: JLCPCB SMT+THT Assembly BOM
+    type: bom
+    dir: JLCPCB
+    options:
+      output: '%f-JLCPCB-BOM.csv'
+      format: CSV
+      exclude_filter: only_jlc_all
+      group_fields: ['Value', 'Footprint', 'LCSC']
+      columns:
+        - field: Value
+          name: Comment
+        - field: References
+          name: Designator
+        - field: Footprint
+          name: Footprint
+        - field: LCSC
+          name: JLCPCB Part #
+      csv:
+        hide_pcb_info: true
+        hide_stats_info: true
+        quote_all: true
+
+  - name: jlcpcb_cpl_all
+    comment: JLCPCB SMT+THT Pick-and-Place (CPL)
+    type: position
+    dir: JLCPCB
+    options:
+      output: '%f-JLCPCB-CPL.csv'
+      format: CSV
+      units: millimeters
+      separate_files_for_front_and_back: false
+      only_smd: false
+      exclude_filter: only_jlc_all
       pre_transform: _rot_footprint_jlcpcb
       columns:
         - id: Ref
