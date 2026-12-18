@@ -173,10 +173,67 @@ class TestAiContextAndPages(unittest.TestCase):
                 str(stock_md),
             )
             self.assertIn("Contrôle DRC PCB", html_out)
-            self.assertIn("Estimation des coûts JLCPCB", html_out)
+            self.assertIn("Ordre de grandeur des coûts JLCPCB", html_out)
             self.assertIn("Pack d'analyse IA / RAG", html_out)
             self.assertIn("Demo-ai-review.zip", html_out)
             self.assertIn("mouser-bom.csv", html_out)
+
+    def test_pages_portal_renders_bom_from_json_with_pipes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            site_dir = Path(tmp) / "site"
+            reports = site_dir / "Reports"
+            reports.mkdir(parents=True)
+            sourcing_json = reports / "bom_sourcing.json"
+            sourcing_json.write_text(
+                json.dumps(
+                    {
+                        "providers": ["jlcpcb"],
+                        "summary": {
+                            "active_bom_lines": 1,
+                            "basic_count": 1,
+                            "extended_count": 0,
+                            "ok_lines": 1,
+                            "low_stock_count": 0,
+                            "oos_count": 0,
+                            "no_lcsc_count": 0,
+                            "unreferenced_count": 0,
+                            "api_error_count": 0,
+                        },
+                        "lines": [
+                            {
+                                "refs_str": "R1",
+                                "qty": 1,
+                                "value": "10k | 1% | 0.1W",
+                                "mpn": "RC0603|10K",
+                                "lcsc": "C25804",
+                                "lib_type": "Basic",
+                                "status": "En stock",
+                                "quotes": {
+                                    "jlcpcb": {
+                                        "stock": 50000,
+                                        "url": "https://www.lcsc.com/product-detail/C25804.html",
+                                        "lib_type": "Basic",
+                                        "price_breaks": [{"qty": 1, "unit_price": 0.002}],
+                                    }
+                                },
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            html_out = build_pages_site.render_html(
+                "PipeDemo",
+                "axpaul/PipeDemo",
+                "1234567",
+                str(site_dir),
+                "",
+                sourcing_json_path=str(sourcing_json),
+            )
+            self.assertIn("<code>10k | 1% | 0.1W</code>", html_out)
+            self.assertIn("<code>RC0603|10K</code>", html_out)
+            self.assertIn("50,000", html_out)
+            self.assertIn("badge-ok", html_out)
 
 
 if __name__ == "__main__":

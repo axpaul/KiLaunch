@@ -26,8 +26,10 @@ PROVIDER_REGISTRY: dict[str, type[SupplierClient]] = {
 
 
 def resolve_providers(spec: str = "auto") -> list[SupplierClient]:
-    """Instantiate supplier clients from 'auto' or a comma-separated provider list."""
+    """Instantiate supplier clients from 'auto', 'none', or a comma-separated provider list."""
     raw = (spec or "auto").strip().lower()
+    if raw in ("none", "off", "disabled"):
+        return []
     if raw == "auto":
         clients: list[SupplierClient] = []
         for cls in PROVIDER_REGISTRY.values():

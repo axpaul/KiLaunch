@@ -231,15 +231,18 @@ def render_html(project_name, repo, sha, site_dir, stock_md, drc_json_path="", s
         est_rows = []
         for est in sourcing_data["cost_estimates"]:
             setup_asm = float(est.get("pcba_setup_usd", 0.0)) + float(est.get("pcba_assembly_usd", 0.0))
+            total_usd = float(est.get("total_usd", 0.0))
+            low_est = max(0.0, total_usd * 0.9)
+            high_est = total_usd * 1.15
             est_rows.append(
                 "<tr>"
                 f"<td><code>{est['board_qty']}</code></td>"
-                f"<td><code>${est['bom_parts_usd']:.2f}</code></td>"
+                f"<td><code>~${est['bom_parts_usd']:.2f}</code></td>"
                 f"<td><code>${est['extended_fee_usd']:.2f}</code> ({est['extended_parts_count']})</td>"
-                f"<td><code>${est['pcb_fab_usd']:.2f}</code></td>"
-                f"<td><code>${setup_asm:.2f}</code></td>"
-                f"<td><strong><code>${est['total_usd']:.2f}</code></strong></td>"
-                f"<td><strong><code>${est['per_board_usd']:.2f}</code></strong></td>"
+                f"<td><code>~${est['pcb_fab_usd']:.2f}</code></td>"
+                f"<td><code>~${setup_asm:.2f}</code></td>"
+                f"<td><code>~${low_est:.0f} - ${high_est:.0f}</code></td>"
+                f"<td><code>~${est['per_board_usd']:.2f}</code></td>"
                 "</tr>"
             )
         pcb_line = ""
@@ -250,14 +253,16 @@ def render_html(project_name, repo, sha, site_dir, stock_md, drc_json_path="", s
                 f'<code>{ps.get("width_mm", 0)} x {ps.get("height_mm", 0)} mm</code> · '
                 f'<code>{ps.get("copper_layers", 2)}</code> couches · '
                 f'<code>{ps.get("smd_top_count", 0)}</code> SMD Top / '
-                f'<code>{ps.get("smd_bottom_count", 0)}</code> SMD Bottom</li></ul>'
+                f'<code>{ps.get("smd_bottom_count", 0)}</code> SMD Bottom · '
+                f'<code>{ps.get("tht_count", 0)}</code> THT</li>'
+                f'<li><em>Ordre de grandeur indicatif en USD (MOQ inclus ; hors frais de port, taxes, gâche bobine et assemblage THT).</em></li></ul>'
             )
         cost_html = (
-            "<section><h2>Estimation des coûts JLCPCB (USD)</h2>"
+            "<section><h2>Ordre de grandeur des coûts JLCPCB (indicatif, USD)</h2>"
             f"{pcb_line}"
             '<div class="table-wrap"><table><thead><tr>'
-            "<th>Qté cartes</th><th>Composants BOM</th><th>Frais Extended</th>"
-            "<th>PCB nu (est.)</th><th>Setup + Assemblage</th><th>Total lot</th><th>Prix / carte</th>"
+            "<th>Qté cartes</th><th>Composants BOM (est.)</th><th>Frais Extended</th>"
+            "<th>PCB nu (est.)</th><th>Setup + Assemblage SMD (est.)</th><th>Fourchette lot (est.)</th><th>Ordre de grandeur / carte</th>"
             f'</tr></thead><tbody>{"".join(est_rows)}</tbody></table></div></section>'
         )
 
@@ -267,11 +272,128 @@ def render_html(project_name, repo, sha, site_dir, stock_md, drc_json_path="", s
             cls = "badge badge-ok"
         elif plain.startswith("RUPTURE"):
             cls = "badge badge-err"
-        elif plain.startswith("Stock faible") or plain.startswith("API") or "NRND" in plain or "Obsolete" in plain:
+        elif (
+            plain.startswith("Stock faible")
+            or plain.startswith("API")
+            or plain.startswith("Sans reference")
+            or "NRND" in plain
+            or "Obsolete" in plain
+        ):
             cls = "badge badge-warn"
         else:
             cls = "badge badge-muted"
         return f'<span class="{cls}">{cell_html}</span>'
+
+    def _unit_price_from_quote_dict(qdict, qty_ref):
+        breaks = qdict.get("price_breaks") or []
+        if not breaks:
+            return None
+        ordered = sorted(breaks, key=lambda pb: int(pb.get("qty", 1)))
+        matched = float(ordered[0].get("unit_price", 0.0))
+        for pb in ordered:
+            if qty_ref >= int(pb.get("qty", 1)):
+                matched = float(pb.get("unit_price", 0.0))
+            else:
+                break
+        return matched
+
+    def _build_stock_table_from_json(data):
+        lines = data.get("lines")
+        if not isinstance(lines, list) or not lines:
+            return None
+        providers = data.get("providers") or []
+        extra_providers = [p for p in providers if p != "jlcpcb"]
+        provider_display = {
+            "jlcpcb": "JLCPCB / LCSC",
+            "mouser": "Mouser",
+            "digikey": "DigiKey",
+            "octopart": "Octopart (Nexar)",
+        }
+        summary = data.get("summary") or {}
+        j_bullets = [
+            f"<strong>Fournisseurs actifs</strong> : <code>{html.escape(', '.join(provider_display.get(p, p) for p in providers) or 'Aucun')}</code>",
+            (
+                f"<strong>Lignes BOM actives</strong> : <code>{int(summary.get('active_bom_lines', 0))}</code> "
+                f"(<code>{int(summary.get('basic_count', 0))}</code> Basic · "
+                f"<code>{int(summary.get('extended_count', 0))}</code> Extended · "
+                f"<code>{int(summary.get('no_lcsc_count', 0))}</code> sans LCSC"
+                + (
+                    f" · <code>{int(summary.get('unreferenced_count', 0))}</code> sans référence d'achat"
+                    if summary.get("unreferenced_count")
+                    else ""
+                )
+                + ")"
+            ),
+            (
+                f"<strong>Disponibilité JLCPCB/LCSC</strong> : <code>{int(summary.get('ok_lines', 0))}</code> en stock · "
+                f"<code>{int(summary.get('low_stock_count', 0))}</code> stock faible · "
+                f"<code>{int(summary.get('oos_count', 0))}</code> en rupture"
+                + (
+                    f" · <code>{int(summary.get('api_error_count', 0))}</code> API indisponible"
+                    if summary.get("api_error_count")
+                    else ""
+                )
+            ),
+        ]
+
+        j_headers = ["Réfs", "Qté", "Valeur", "MPN", "LCSC", "Type", "Stock LCSC", "PU (x5)"]
+        for p in extra_providers:
+            j_headers.append(provider_display.get(p, p))
+        j_headers.append("Statut")
+
+        j_rows = []
+        for ln in lines:
+            quotes = ln.get("quotes") or {}
+            jlc_q = quotes.get("jlcpcb")
+            code = ln.get("lcsc") or ""
+            qty = int(ln.get("qty", 0))
+            if code:
+                lcsc_url = (jlc_q or {}).get("url") or f"https://www.lcsc.com/product-detail/{code}.html"
+                lcsc_cell = f'<a href="{html.escape(lcsc_url)}" target="_blank" rel="noopener">{html.escape(code)}</a>'
+            else:
+                lcsc_cell = "—"
+
+            lib_type = ln.get("lib_type") or ((jlc_q or {}).get("lib_type") if jlc_q else "—")
+            if isinstance(jlc_q, dict):
+                stock_cell = f"{int(jlc_q.get('stock', 0)):,}"
+                up = _unit_price_from_quote_dict(jlc_q, qty * 5)
+                pu_cell = f"${up:.4f}" if up is not None else "—"
+            else:
+                stock_cell = "?" if (code and "jlcpcb" in providers) else "—"
+                pu_cell = "—"
+
+            row = [
+                f"<code>{html.escape(str(ln.get('refs_str', '')))}</code>",
+                str(qty),
+                f"<code>{html.escape(str(ln.get('value', '')))}</code>",
+                f"<code>{html.escape(str(ln.get('mpn', '')))}</code>" if ln.get("mpn") else "—",
+                lcsc_cell,
+                html.escape(str(lib_type or "—")),
+                stock_cell,
+                pu_cell,
+            ]
+            for p in extra_providers:
+                pq = quotes.get(p)
+                if isinstance(pq, dict):
+                    p_stock = f"{int(pq.get('stock', 0)):,}"
+                    p_up = _unit_price_from_quote_dict(pq, qty * 5)
+                    p_lbl = f"{p_stock} (${p_up:.4f})" if p_up is not None else p_stock
+                    p_url = pq.get("url") or ""
+                    row.append(
+                        f'<a href="{html.escape(p_url)}" target="_blank" rel="noopener">{html.escape(p_lbl)}</a>'
+                        if p_url
+                        else html.escape(p_lbl)
+                    )
+                else:
+                    row.append("—")
+            row.append(html.escape(str(ln.get("status", ""))))
+            j_rows.append(row)
+        return j_bullets, j_headers, j_rows
+
+    if isinstance(sourcing_data, dict):
+        from_json = _build_stock_table_from_json(sourcing_data)
+        if from_json is not None:
+            bullets, headers, rows = from_json
 
     stock_html = ""
     if headers and rows:

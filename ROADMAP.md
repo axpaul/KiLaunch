@@ -16,26 +16,22 @@ Feuille de route technique et pédagogique pour faire évoluer `axpaul/KiLaunch`
 
 ## Backlog (prochaines évolutions)
 
-### 1. Mettre à jour les versions d'actions GitHub (transition Node 24)
+### 1. Mettre à jour les versions d'actions GitHub (transition Node 24 & épinglage SHA)
 - **État** : Idée
-- **Objectif** : mettre à jour `actions/checkout`, `actions/setup-python`, `actions/upload-artifact` et `actions/download-artifact` dans [`.github/workflows/kicad10-ci.yml`](.github/workflows/kicad10-ci.yml) vers les majeures compatibles Node 24 pour supprimer les avertissements de dépréciation Node 20 dans les logs.
+- **Objectif** : mettre à jour `actions/checkout`, `actions/setup-python`, `actions/upload-artifact` et `actions/download-artifact` dans [`.github/workflows/kicad10-ci.yml`](.github/workflows/kicad10-ci.yml) vers les majeures compatibles Node 24 (et épingler par SHA) pour supprimer les avertissements de dépréciation Node 20 et renforcer la sécurité supply-chain.
 
-### 2. Factoriser les configurations KiBot 2/4/6 couches
-- **État** : Idée
-- **Objectif** : mutualiser la base commune de [`kibot/kibot-2layer.yaml`](kibot/kibot-2layer.yaml) et [`kibot/kibot-4layer.yaml`](kibot/kibot-4layer.yaml) via `import:` KiBot et ajouter le support 6 couches.
-
-### 3. Détection automatique des polices non portables (optionnel)
+### 2. Détection automatique des polices non portables (optionnel)
 - **État** : Idée
 - **Objectif** : signaler en CI les polices système non portables (`Arial`, `Calibri`, etc.) dans les `.kicad_sch` / `.kicad_pcb` qui provoquent des substitutions sous Linux Docker.
 - **Note côté `Avionic-Mastodonte`** : les 11 `text_box` en `Arial` des schémas ont été passés en police vectorielle native KiCad (PR #3) ; il reste 46 textes de sérigraphie (`gr_text`) en `Calibri` dans `BR-Motor.kicad_pcb`, volontairement non modifiés tant que la mise en page sérigraphie n'est pas revue.
 
-### 4. Commentaire automatique de diff BOM & coût sur les Pull Requests
+### 3. Commentaire automatique de diff BOM & coût sur les Pull Requests
 - **État** : Idée
 - **Objectif** : comparer `bom_sourcing.json` de la branche PR avec celui de `main` pour commenter la PR avec les composants ajoutés/supprimés et la variation de coût estimée.
 
-### 5. Brancher un second projet KiCad sur `KiLaunch@v1`
+### 4. Brancher un second projet KiCad sur `KiLaunch@v1`
 - **État** : Idée
-- **Objectif** : appliquer [`examples/hardware-ci.yml`](examples/hardware-ci.yml) à un autre dépôt matériel (ex. `KinetiCoreDC-Light` ou une carte 2 couches) pour valider en conditions réelles le profil [`kibot/kibot-2layer.yaml`](kibot/kibot-2layer.yaml).
+- **Objectif** : appliquer [`examples/hardware-ci.yml`](examples/hardware-ci.yml) à un autre dépôt matériel (ex. `KinetiCoreDC-Light` ou une carte 2 couches) pour valider en conditions réelles le profil unifié [`kibot/kibot.yaml`](kibot/kibot.yaml).
 
 ---
 
@@ -53,4 +49,6 @@ Feuille de route technique et pédagogique pour faire évoluer `axpaul/KiLaunch`
 - [x] Estimation des coûts BOM + PCB + PCBA JLCPCB ([`scripts/suppliers/cost_estimator.py`](scripts/suppliers/cost_estimator.py)) par lots (`5, 10, 50`).
 - [x] Générateur d'artefacts IA / RAG ([`scripts/build_ai_context.py`](scripts/build_ai_context.py)) : `manifest.json`, dossiers `00_overview.md`..`04_pcb_dfm_cost.md`, netlist XML nettoyée, `chunks.jsonl` et archive ZIP.
 - [x] Affichage du statut DRC, des coûts estimés, des paniers Mouser/DigiKey et du pack IA/RAG sur le portail GitHub Pages ([`scripts/build_pages_site.py`](scripts/build_pages_site.py)).
+- [x] Unification des profils KiBot dans [`kibot/kibot.yaml`](kibot/kibot.yaml) (couches cuivre automatiques 2/4/6/8+ via `layers: copper`, modes d'assemblage `smt`/`all`) et tests d'intégration Docker sur cartes 2 et 6 couches (PR #2).
+- [x] Durcissement `v1.2` : BOM KiCad CLI source de vérité unique + support hiérarchie multi-instance, DRC bloquant sur tags `v*` + `--refill-zones`, Releases immuables (sans `--clobber`), gestion explicite des pannes API et composants non sourcés, cache fournisseurs inter-runs, correction boîte englobante PCB (`Edge.Cuts`) + MOQ + fourchettes indicatives, rendu portail directement depuis `bom_sourcing.json`, coupure API en mode `confidential` et hygiène CI (`env:`, `concurrency`, `timeout-minutes`).
 - [x] CI interne de tests unitaires ([`.github/workflows/test.yml`](.github/workflows/test.yml) et [`tests/`](tests/)).

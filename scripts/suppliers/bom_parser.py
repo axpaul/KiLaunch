@@ -138,17 +138,15 @@ def extract_bom_from_schematics(
             blk = body[m.start() : end]
             pos = end
 
-            ref_m = re.search(r'\(reference "([^"]+)"\)', blk) or re.search(
-                r'\(property "Reference" "([^"]+)"', blk
-            )
-            ref = ref_m.group(1) if ref_m else ""
-            if not ref or ref.startswith("#") or ref in seen_refs:
-                continue
+            instance_refs = re.findall(r'\(reference "([^"]+)"\)', blk)
+            if not instance_refs:
+                prop_ref_m = re.search(r'\(property "Reference" "([^"]+)"', blk)
+                if prop_ref_m:
+                    instance_refs = [prop_ref_m.group(1)]
 
             in_bom = "(in_bom no)" not in blk
             if not in_bom and not include_non_bom:
                 continue
-            seen_refs.add(ref)
 
             def prop(*names: str) -> str:
                 for name in names:
@@ -162,39 +160,74 @@ def extract_bom_from_schematics(
                             return val
                 return ""
 
-            components.append(
-                Component(
-                    ref=ref,
-                    value=prop("Value"),
-                    footprint=prop("Footprint"),
-                    datasheet=prop("Datasheet"),
-                    description=prop("Description"),
-                    manufacturer=prop("Manufacturer", "Manufacturer_Name"),
-                    mpn=prop("MPN", "Manufacturer_Part_Number"),
-                    lcsc=prop("LCSC", "LCSC Part #", "JLCPCB Part #"),
-                    mouser=prop("Mouser", "Mouser Part Number", "Mouser PN"),
-                    digikey=prop("DigiKey", "Digi-Key", "DigiKey Part Number", "Digi-Key_PN"),
-                    dnp="(dnp yes)" in blk,
-                    in_bom=in_bom,
-                    on_board="(on_board no)" not in blk,
+            value = prop("Value")
+            footprint = prop("Footprint")
+            datasheet = prop("Datasheet")
+            description = prop("Description")
+            manufacturer = prop("Manufacturer", "Manufacturer_Name")
+            mpn = prop("MPN", "Manufacturer_Part_Number")
+            lcsc = prop("LCSC", "LCSC Part #", "JLCPCB Part #")
+            mouser = prop("Mouser", "Mouser Part Number", "Mouser PN")
+            digikey = prop("DigiKey", "Digi-Key", "DigiKey Part Number", "Digi-Key_PN")
+            is_dnp = "(dnp yes)" in blk
+            on_board = "(on_board no)" not in blk
+
+            for ref in instance_refs:
+                if not ref or ref.startswith("#") or ref in seen_refs:
+                    continue
+                seen_refs.add(ref)
+                components.append(
+                    Component(
+                        ref=ref,
+                        value=value,
+                        footprint=footprint,
+                        datasheet=datasheet,
+                        description=description,
+                        manufacturer=manufacturer,
+                        mpn=mpn,
+                        lcsc=lcsc,
+                        mouser=mouser,
+                        digikey=digikey,
+                        dnp=is_dnp,
+                        in_bom=in_bom,
+                        on_board=on_board,
+                    )
                 )
-            )
 
     return components
 
 
-def extract_bom_from_csv(csv_path: str | Path) -> list[Component]:
-    """Parse a BOM CSV file into normalized Component entries."""
+def _is_truthy_flag(raw: str | None) -> bool:
+    val = (raw or "").strip().lower()
+    return val not in ("", "no", "false", "0")
+
+
+def extract_bom_from_csv(
+    csv_path: str | Path,
+    *,
+    include_non_bom: bool = False,
+) -> list[Component]:
+    """Parse a KiCad CLI or KiBot BOM CSV file into normalized Component entries."""
     components: list[Component] = []
+    seen_refs: set[str] = set()
     with open(csv_path, "r", encoding="utf-8-sig") as fh:
         reader = csv.DictReader(fh)
         for row in reader:
             refs_raw = row.get("Reference") or row.get("Designator") or row.get("References") or ""
             refs = [x.strip() for x in refs_raw.split(",") if x.strip()]
-            dnp_val = (row.get("DNP") or "").strip().lower()
-            is_dnp = dnp_val not in ("", "no", "false", "0")
+            is_dnp = _is_truthy_flag(row.get("DNP"))
+            excl_bom = _is_truthy_flag(row.get("ExcludeFromBOM") or row.get("Exclude from BOM"))
+            excl_board = _is_truthy_flag(
+                row.get("ExcludeFromBoard") or row.get("Exclude from Board")
+            )
+            in_bom = not excl_bom
+            if not in_bom and not include_non_bom:
+                continue
 
             for ref in refs:
+                if ref.startswith("#") or ref in seen_refs:
+                    continue
+                seen_refs.add(ref)
                 components.append(
                     Component(
                         ref=ref,
@@ -223,7 +256,8 @@ def extract_bom_from_csv(csv_path: str | Path) -> list[Component]:
                             or ""
                         ).strip(),
                         dnp=is_dnp,
-                        in_bom=True,
+                        in_bom=in_bom,
+                        on_board=not excl_board,
                     )
                 )
 

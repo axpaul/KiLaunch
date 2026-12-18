@@ -23,9 +23,9 @@ Ton dépôt matériel (ex: Avionic-Mastodonte)
 ┌──────────────────────────────────────────────────────────────────────────┐
 │  axpaul/KiLaunch                                                         │
 │  ├── .github/workflows/kicad10-ci.yml   (Workflow réutilisable, 0 inline)│
-│  ├── .github/workflows/test.yml         (Tests unitaires internes)       │
-│  ├── kibot/kibot-4layer.yaml            (Config KiBot 4 couches)         │
-│  ├── kibot/kibot-2layer.yaml            (Config KiBot 2 couches)         │
+│  ├── .github/workflows/test.yml         (Tests unitaires & Docker KiBot) │
+│  ├── kibot/kibot.yaml                   (Config KiBot unifiée 2/4/6/8+L) │
+│  ├── scripts/check_pcb_hygiene.py       (Stackup, synchro SCH/PCB, CPL)  │
 │  ├── scripts/drc_summary.py             (Analyse DRC JSON -> MD/JSON)    │
 │  ├── scripts/check_lcsc_stock.py        (Sourcing & coûts JLCPCB)        │
 │  ├── scripts/suppliers/                 (JLCPCB, Mouser, DigiKey, Nexar) │
@@ -35,7 +35,7 @@ Ton dépôt matériel (ex: Avionic-Mastodonte)
         │                        │                        │
         ▼                        ▼                        ▼
   Artefacts CI           GitHub Pages (main)       GitHub Release (v*)
-  (Build, Stock, AI)     Portail public 1-clic     Pack fab permanent
+  (Build, Stock, AI)     Portail public 1-clic     Pack fab immuable
 ```
 
 ---
@@ -82,7 +82,7 @@ jobs:
 ### Étape 2 — Dépôt public vs dépôt privé / confidentiel
 
 - **Dépôt public** : activer GitHub Pages une seule fois dans **Settings -> Pages -> Build and deployment -> Source -> `GitHub Actions`**. Le portail public sera déployé sur `https://<ton-compte>.github.io/<ton-repo>/`.
-- **Dépôt privé ou `confidential: true`** : ne rien activer dans GitHub Pages. KiLaunch détecte automatiquement les dépôts privés (mode *fail-closed*), désactive GitHub Pages et les Releases publiques, n'expose aucun lien externe et laisse l'ensemble des livrables accessibles dans les **artefacts GitHub Actions** du run.
+- **Dépôt privé ou `confidential: true`** : ne rien activer dans GitHub Pages. KiLaunch détecte automatiquement les dépôts privés (mode *fail-closed*), désactive GitHub Pages et les Releases publiques, n'expose aucun lien externe et laisse l'ensemble des livrables accessibles dans les **artefacts GitHub Actions** du run. Lorsque `confidential: true` est actif et `providers` vaut `auto`, tous les appels aux API fournisseurs externes sont également coupés par défaut (`providers: none`).
 
 ---
 
@@ -95,18 +95,18 @@ jobs:
 | `project_name` | *(requis)* | Nom de base des fichiers `<project_name>.kicad_sch` et `.kicad_pcb` |
 | `project_dir` | `'.'` | Sous-dossier contenant le projet KiCad (utile pour mono-repos multi-cartes) |
 | `jlcpcb_assembly_mode` | `'smt'` | `'smt'` (CMS uniquement dans BOM+CPL JLCPCB) ou `'all'` (CMS + traversants THT) |
-| `strict_drc` | `false` | `true` pour faire échouer la CI s'il reste des erreurs DRC / ratsnest |
+| `strict_drc` | `false` | `true` pour faire échouer la CI s'il reste des erreurs DRC / ratsnest (**toujours bloquant sur les tags `v*`**) |
 | `strict_sync` | `false` | `true` pour faire échouer la CI en cas d'écart Valeur/Empreinte entre SCH et PCB |
-| `providers` | `'auto'` | `'auto'` (JLCPCB + fournisseurs dont les secrets sont définis) ou liste (`jlcpcb,mouser,digikey,octopart`) |
-| `cost_quantities` | `'5,10,50'` | Quantités de cartes pour l'estimation des coûts JLCPCB |
+| `providers` | `'auto'` | `'auto'` (JLCPCB + fournisseurs dont les secrets sont définis), `'none'` (hors ligne), ou liste (`jlcpcb,mouser,digikey,octopart`) |
+| `cost_quantities` | `'5,10,50'` | Quantités de cartes pour l'ordre de grandeur des coûts JLCPCB |
 | `low_stock_threshold` | `500` | Seuil d'avertissement stock faible JLCPCB / LCSC |
-| `fail_on_oos` | `false` | `true` pour bloquer la CI si un composant monté est à `0` en stock |
+| `fail_on_oos` | `false` | `true` pour bloquer la CI si un composant monté est à `0` en stock ou si l'API JLCPCB/LCSC est indisponible |
 | `generate_ai_context` | `true` | Génère l'artefact `AI-Review/` (Markdown, JSON, `chunks.jsonl`, ZIP) |
-| `confidential` | `false` | `true` pour forcer le mode confidentiel (artefacts Actions uniquement, sans Pages ni Releases) |
+| `confidential` | `false` | `true` pour forcer le mode confidentiel (artefacts Actions uniquement, sans Pages, sans Releases et sans appels API fournisseurs par défaut) |
 | `publish_pages` | `true` | Déploie le portail statique sur GitHub Pages sur `main` (ignoré automatiquement si dépôt privé ou `confidential=true`) |
-| `publish_release` | `true` | Crée/met à jour une GitHub Release sur tag `v*` (ignoré automatiquement si dépôt privé ou `confidential=true`) |
+| `publish_release` | `true` | Crée une GitHub Release immuable sur tag `v*` (ignoré automatiquement si dépôt privé ou `confidential=true`) |
 | `docker_image` | `ghcr.io/inti-cmnb/kicad10_auto_full:1.9.1` | Image Docker KiCad 10 + KiBot épinglée pour garantir la reproductibilité |
-| `kilaunch_ref` | `'v1'` | Branche ou tag de `KiLaunch` utilisé pour les scripts & configs |
+| `kilaunch_ref` | `'v1'` | Branche, tag ou SHA de `KiLaunch` utilisé pour les scripts & configs (**à garder aligné avec la référence `@<ref>` du workflow**) |
 | `layers` | `'auto'` | *(Déprécié, conservé pour compatibilité)* — toutes les couches cuivre actives (2, 4, 6, 8+) sont exportées via `layers: copper` |
 
 ### Secrets optionnels (multi-fournisseurs)
@@ -121,7 +121,9 @@ jobs:
 
 > **Surcharge locale :** si ton dépôt matériel possède `.kibot/kibot.yaml` (à la racine ou dans `<project_dir>/.kibot/kibot.yaml`), KiLaunch l'utilise automatiquement à la place de la config centrale [`kibot/kibot.yaml`](kibot/kibot.yaml).
 
-> **Zones de cuivre :** `check_zone_fills: true` est actif dans [`kibot/kibot.yaml`](kibot/kibot.yaml). Penser à recalculer les zones (touche `B` dans KiCad) avant de committer une modification PCB.
+> **Zones de cuivre :** `check_zone_fills: true` dans [`kibot/kibot.yaml`](kibot/kibot.yaml) recalcule les zones avant l'export des Gerbers, et `kicad-cli pcb drc --refill-zones` fait de même avant le DRC afin que le contrôle porte sur les mêmes remplissages que la fabrication. Penser malgré tout à recalculer les zones (touche `B` dans KiCad) avant de committer pour garder le `.kicad_pcb` propre.
+
+> **Épinglage de version :** si tu épingles l'appel du workflow sur un SHA précis (`uses: axpaul/KiLaunch/.github/workflows/kicad10-ci.yml@<SHA>`), renseigne également `kilaunch_ref: <SHA>` afin que les scripts Python et la config KiBot proviennent exactement du même commit.
 
 ---
 
