@@ -38,6 +38,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from suppliers import (  # noqa: E402
     Component,
     PcbSpecs,
+    PriceBreak,
     QuantityCostEstimate,
     SupplierClient,
     SupplierQuote,
@@ -48,6 +49,11 @@ from suppliers import (  # noqa: E402
     parse_pcb_specs,
     resolve_providers,
 )
+
+
+def _md_escape(text: str) -> str:
+    """Escape pipe characters so component values never break Markdown tables."""
+    return str(text).replace("|", "\\|")
 
 
 def parse_quantities(raw: str) -> list[int]:
@@ -63,28 +69,35 @@ def parse_quantities(raw: str) -> list[int]:
 
 
 def group_components(components: list[Component]) -> list[dict[str, Any]]:
-    """Group individual schematic references into unique BOM lines."""
-    grouped: dict[tuple[str, str, str, str, str, bool], list[Component]] = defaultdict(list)
+    """Group individual schematic references into unique BOM lines (retaining unreferenced parts)."""
+    grouped: dict[tuple[str, str, str, str, str, str, bool], list[Component]] = defaultdict(list)
     for comp in components:
-        if not comp.lcsc and not comp.mpn and not comp.mouser and not comp.digikey:
-            continue
-        key = (comp.lcsc, comp.value, comp.mpn, comp.mouser, comp.digikey, comp.dnp)
+        key = (
+            comp.lcsc,
+            comp.value,
+            comp.footprint,
+            comp.mpn,
+            comp.mouser,
+            comp.digikey,
+            comp.dnp,
+        )
         grouped[key].append(comp)
 
     lines: list[dict[str, Any]] = []
-    for (lcsc, value, mpn, mouser, digikey, is_dnp), items in sorted(
+    for (lcsc, value, footprint, mpn, mouser, digikey, is_dnp), items in sorted(
         grouped.items(),
-        key=lambda x: (x[0][5], x[0][0] == "", sorted(c.ref for c in x[1])[0]),
+        key=lambda x: (x[0][6], x[0][0] == "", sorted(c.ref for c in x[1])[0]),
     ):
         refs = sorted(c.ref for c in items)
         sample = items[0]
+        unreferenced = not (lcsc or mpn or mouser or digikey)
         lines.append(
             {
                 "refs": refs,
                 "refs_str": ",".join(refs),
                 "qty": len(refs),
                 "value": value,
-                "footprint": sample.footprint,
+                "footprint": footprint,
                 "description": sample.description,
                 "manufacturer": sample.manufacturer,
                 "mpn": mpn,
@@ -92,11 +105,94 @@ def group_components(components: list[Component]) -> list[dict[str, Any]]:
                 "mouser": mouser,
                 "digikey": digikey,
                 "dnp": is_dnp,
+                "unreferenced": unreferenced,
                 "sample_component": sample,
                 "quotes": {},
             }
         )
     return lines
+
+
+def load_supplier_cache(
+    cache_path: Path,
+    clients: list[SupplierClient],
+    *,
+    ttl_hours: float = 24.0,
+) -> None:
+    """Hydrate client in-memory caches from a persistent JSON cache file (within TTL)."""
+    if not cache_path.is_file():
+        return
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    if not isinstance(raw, dict):
+        return
+
+    now = time.time()
+    max_age = max(ttl_hours, 0.0) * 3600.0
+    client_by_name = {c.name: c for c in clients}
+    for pname, entries in raw.items():
+        client = client_by_name.get(pname)
+        if client is None or not isinstance(entries, dict):
+            continue
+        for key, entry in entries.items():
+            if not isinstance(entry, dict):
+                continue
+            ts = float(entry.get("ts", 0.0))
+            if max_age > 0 and (now - ts) > max_age:
+                continue
+            qdata = entry.get("quote")
+            if not isinstance(qdata, dict):
+                continue
+            breaks = [
+                PriceBreak(
+                    qty=int(pb.get("qty", 1)),
+                    unit_price=float(pb.get("unit_price", 0.0)),
+                    currency=str(pb.get("currency", "USD")),
+                )
+                for pb in (qdata.get("price_breaks") or [])
+                if isinstance(pb, dict)
+            ]
+            client._cache[key] = SupplierQuote(
+                provider=str(qdata.get("provider", pname)),
+                part_number=str(qdata.get("part_number", "")),
+                stock=int(qdata.get("stock", 0)),
+                mpn=str(qdata.get("mpn", "")),
+                manufacturer=str(qdata.get("manufacturer", "")),
+                lib_type=str(qdata.get("lib_type", "")),
+                lifecycle=str(qdata.get("lifecycle", "")),
+                currency=str(qdata.get("currency", "USD")),
+                price_breaks=breaks,
+                url=str(qdata.get("url", "")),
+                datasheet_url=str(qdata.get("datasheet_url", "")),
+                extra=dict(qdata.get("extra") or {}),
+            )
+
+
+def save_supplier_cache(cache_path: Path, clients: list[SupplierClient]) -> None:
+    """Persist successful supplier quotes to a JSON cache file for subsequent CI runs."""
+    existing: dict[str, dict[str, Any]] = {}
+    if cache_path.is_file():
+        try:
+            loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except Exception:
+            existing = {}
+
+    now = time.time()
+    for client in clients:
+        bucket = existing.setdefault(client.name, {})
+        for key, quote in client._cache.items():
+            if quote is not None:
+                bucket[key] = {"ts": now, "quote": quote.to_dict()}
+
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    cache_path.write_text(
+        json.dumps(existing, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
 
 
 def query_all_suppliers(
@@ -174,15 +270,19 @@ def evaluate_and_render(
 ) -> tuple[str, dict[str, Any]]:
     """Evaluate stock/lifecycle status and build both Markdown report and structured JSON payload."""
     active_provider_names = [c.name for c in clients]
+    has_jlcpcb = "jlcpcb" in active_provider_names
     extra_providers = [c for c in clients if c.name != "jlcpcb"]
 
     oos_items: list[dict[str, Any]] = []
     low_items: list[dict[str, Any]] = []
     no_lcsc_items: list[dict[str, Any]] = []
+    unreferenced_items: list[dict[str, Any]] = []
     api_err_items: list[dict[str, Any]] = []
     lifecycle_risk_items: list[dict[str, Any]] = []
     basic_count = 0
+    preferred_count = 0
     extended_count = 0
+    lcsc_only_count = 0
 
     table_rows: list[list[str]] = []
     json_lines: list[dict[str, Any]] = []
@@ -194,6 +294,9 @@ def evaluate_and_render(
         mpn = ln["mpn"]
         code = ln["lcsc"]
         is_dnp = ln["dnp"]
+        is_unreferenced = bool(ln.get("unreferenced")) or not (
+            code or mpn or ln.get("mouser") or ln.get("digikey")
+        )
         quotes: dict[str, SupplierQuote] = ln["quotes"]
         jlc_q = quotes.get("jlcpcb")
 
@@ -212,7 +315,22 @@ def evaluate_and_render(
             if q.mpn:
                 best_mpn = best_mpn or q.mpn
 
-        if not code:
+        if is_unreferenced:
+            if not is_dnp:
+                unreferenced_items.append(
+                    {
+                        "refs": refs_str,
+                        "qty": qty,
+                        "value": value,
+                        "footprint": ln["footprint"],
+                    }
+                )
+            status = "DNP (sans ref)" if is_dnp else "Sans reference d'achat"
+            lcsc_cell = "—"
+            lib_type = "—"
+            stock_cell = "—"
+            unit_price_cell = "—"
+        elif not code:
             if not is_dnp:
                 no_lcsc_items.append(
                     {"refs": refs_str, "qty": qty, "value": value, "mpn": mpn, "dnp": is_dnp}
@@ -220,6 +338,8 @@ def evaluate_and_render(
             alt_available = any(q.stock > 0 for name, q in quotes.items() if name != "jlcpcb")
             if is_dnp:
                 status = "DNP (sans LCSC)"
+            elif not clients:
+                status = "Verification desactivee"
             elif alt_available:
                 status = "Hors LCSC (dispo autre)"
             else:
@@ -228,6 +348,12 @@ def evaluate_and_render(
             lib_type = "—"
             stock_cell = "—"
             unit_price_cell = "—"
+        elif not has_jlcpcb:
+            lcsc_cell = f"[{code}](https://www.lcsc.com/product-detail/{code}.html)"
+            lib_type = "—"
+            stock_cell = "—"
+            unit_price_cell = "—"
+            status = "DNP (verification desactivee)" if is_dnp else "Verification desactivee"
         elif jlc_q is None:
             if not is_dnp:
                 api_err_items.append({"refs": refs_str, "code": code, "value": value})
@@ -242,8 +368,12 @@ def evaluate_and_render(
             if not is_dnp:
                 if lib_type == "Basic":
                     basic_count += 1
-                else:
+                elif lib_type == "Preferred":
+                    preferred_count += 1
+                elif lib_type == "Extended":
                     extended_count += 1
+                else:
+                    lcsc_only_count += 1
 
             if is_dnp:
                 status = f"DNP ({stock:,})"
@@ -268,18 +398,18 @@ def evaluate_and_render(
             best_mpn = jlc_q.mpn or mpn
 
         row_cells = [
-            f"`{refs_str}`",
+            f"`{_md_escape(refs_str)}`",
             str(qty),
-            f"`{value}`",
-            f"`{best_mpn}`",
+            f"`{_md_escape(value)}`",
+            f"`{_md_escape(best_mpn)}`" if best_mpn else "—",
             lcsc_cell,
-            lib_type,
+            _md_escape(lib_type),
             stock_cell,
             unit_price_cell,
         ]
         for client in extra_providers:
             row_cells.append(_fmt_quote_cell(quotes.get(client.name), qty_ref=qty * 5))
-        row_cells.append(status)
+        row_cells.append(_md_escape(status))
         table_rows.append(row_cells)
 
         json_lines.append(
@@ -296,6 +426,8 @@ def evaluate_and_render(
                 "mouser": ln["mouser"],
                 "digikey": ln["digikey"],
                 "dnp": is_dnp,
+                "unreferenced": is_unreferenced,
+                "lib_type": lib_type,
                 "status": status.replace("**", ""),
                 "lifecycle_risks": risks,
                 "quotes": {k: v.to_dict() for k, v in quotes.items()},
@@ -303,25 +435,52 @@ def evaluate_and_render(
         )
 
     total_bom_lines = sum(1 for ln in bom_lines if not ln["dnp"])
-    ok_lines = max(
-        0,
-        total_bom_lines - len(oos_items) - len(low_items) - len(no_lcsc_items) - len(api_err_items),
-    )
+    if has_jlcpcb:
+        ok_lines = max(
+            0,
+            total_bom_lines
+            - len(oos_items)
+            - len(low_items)
+            - len(no_lcsc_items)
+            - len(unreferenced_items)
+            - len(api_err_items),
+        )
+    else:
+        ok_lines = 0
 
-    provider_labels = ", ".join(c.display_name for c in clients) or "Aucun"
+    provider_labels = ", ".join(c.display_name for c in clients) or "Aucun (mode hors ligne / confidentiel)"
+    lib_parts = [f"`{basic_count}` Basic"]
+    if preferred_count:
+        lib_parts.append(f"`{preferred_count}` Preferred")
+    lib_parts.append(f"`{extended_count}` Extended")
+    if lcsc_only_count:
+        lib_parts.append(f"`{lcsc_only_count}` LCSC-only")
+    lib_parts.append(f"`{len(no_lcsc_items)}` sans LCSC")
+    if unreferenced_items:
+        lib_parts.append(f"`{len(unreferenced_items)}` sans reference d'achat")
+
     md_lines = [
         "## Statut BOM, Stock & Coûts Multi-Fournisseurs",
         "",
         f"- **Fournisseurs actifs** : `{provider_labels}`",
-        (
-            f"- **Lignes BOM actives** : `{total_bom_lines}` "
-            f"(`{basic_count}` Basic · `{extended_count}` Extended/LCSC · `{len(no_lcsc_items)}` sans code LCSC)"
-        ),
-        (
+        f"- **Lignes BOM actives** : `{total_bom_lines}` ({' · '.join(lib_parts)})",
+    ]
+    if has_jlcpcb:
+        avail_line = (
             f"- **Disponibilité JLCPCB/LCSC** : `{ok_lines}` en stock · "
             f"`{len(low_items)}` stock faible (`< {low_threshold}`) · `{len(oos_items)}` en rupture"
-        ),
-    ]
+        )
+        if api_err_items:
+            avail_line += f" · `{len(api_err_items)}` API indisponible"
+        md_lines.append(avail_line)
+    else:
+        md_lines.append(
+            "- **Disponibilité fournisseurs** : vérification externe désactivée (aucun appel réseau sortant)."
+        )
+    if unreferenced_items:
+        md_lines.append(
+            f"- **Composants sans référence d'achat** : `{len(unreferenced_items)}` ligne(s) sans LCSC, MPN, Mouser ni DigiKey"
+        )
     if lifecycle_risk_items:
         md_lines.append(
             f"- **Alertes cycle de vie (NRND/EOL)** : `{len(lifecycle_risk_items)}` référence(s)"
@@ -349,7 +508,7 @@ def evaluate_and_render(
         md_lines.extend(
             [
                 "",
-                "### Estimation des coûts JLCPCB (BOM + PCB + PCBA)",
+                "### Ordre de grandeur des coûts JLCPCB (indicatif, USD)",
                 "",
             ]
         )
@@ -361,19 +520,21 @@ def evaluate_and_render(
             )
         md_lines.extend(
             [
-                "- *Estimation indicative en USD (hors frais de port, taxes, options spéciales et composants hors LCSC).*",
+                "- *Ordre de grandeur indicatif en USD (intègre les MOQ fournisseurs ; hors frais de port, taxes, pertes/gâche bobine, assemblage THT et composants non chiffrés).*",
                 "",
-                "| Qté cartes | Composants BOM | Frais Extended | PCB nu (est.) | Setup + Assemblage (est.) | Total lot (est.) | Prix / carte (est.) |",
+                "| Qté cartes | Composants BOM (est.) | Frais Extended | PCB nu (est.) | Setup + Assemblage SMD (est.) | Fourchette lot (est.) | Ordre de grandeur / carte |",
                 "| :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
             ]
         )
         for est in cost_estimates:
             setup_asm = est.pcba_setup_usd + est.pcba_assembly_usd
+            low_est = max(0.0, est.total_usd * 0.9)
+            high_est = est.total_usd * 1.15
             md_lines.append(
-                f"| `{est.board_qty}` | `${est.bom_parts_usd:.2f}` | "
+                f"| `{est.board_qty}` | `~${est.bom_parts_usd:.2f}` | "
                 f"`${est.extended_fee_usd:.2f}` ({est.extended_parts_count}) | "
-                f"`${est.pcb_fab_usd:.2f}` | `${setup_asm:.2f}` | "
-                f"**`${est.total_usd:.2f}`** | **`${est.per_board_usd:.2f}`** |"
+                f"`~${est.pcb_fab_usd:.2f}` | `~${setup_asm:.2f}` | "
+                f"`~${low_est:.0f} - ${high_est:.0f}` | `~${est.per_board_usd:.2f}` |"
             )
 
     report_md = "\n".join(md_lines) + "\n"
@@ -382,12 +543,15 @@ def evaluate_and_render(
         "summary": {
             "active_bom_lines": total_bom_lines,
             "basic_count": basic_count,
+            "preferred_count": preferred_count,
             "extended_count": extended_count,
+            "lcsc_only_count": lcsc_only_count,
             "ok_lines": ok_lines,
             "low_stock_threshold": low_threshold,
             "low_stock_count": len(low_items),
             "oos_count": len(oos_items),
             "no_lcsc_count": len(no_lcsc_items),
+            "unreferenced_count": len(unreferenced_items),
             "api_error_count": len(api_err_items),
             "lifecycle_risk_count": len(lifecycle_risk_items),
         },
@@ -395,6 +559,7 @@ def evaluate_and_render(
             "oos": oos_items,
             "low_stock": low_items,
             "no_lcsc": no_lcsc_items,
+            "unreferenced": unreferenced_items,
             "api_errors": api_err_items,
             "lifecycle_risks": lifecycle_risk_items,
         },
@@ -428,7 +593,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--providers",
         default="auto",
-        help="Comma-separated providers (jlcpcb,mouser,digikey,octopart) or 'auto' (default: auto).",
+        help="Comma-separated providers (jlcpcb,mouser,digikey,octopart), 'auto', or 'none' (default: auto).",
     )
     parser.add_argument(
         "--low-threshold",
@@ -444,7 +609,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--fail-on-oos",
         action="store_true",
-        help="Exit non-zero if any non-DNP LCSC part has 0 stock.",
+        help="Exit non-zero if any non-DNP LCSC part has 0 stock or if the JLCPCB/LCSC API is unreachable.",
+    )
+    parser.add_argument(
+        "--fail-on-api-error",
+        action="store_true",
+        help="Exit non-zero if any active LCSC part lookup fails due to API unavailability.",
+    )
+    parser.add_argument(
+        "--cache-file",
+        help="Optional persistent JSON cache file for supplier quotes across CI runs.",
+    )
+    parser.add_argument(
+        "--cache-ttl-hours",
+        type=float,
+        default=24.0,
+        help="Maximum age in hours for cached supplier quotes (default: 24).",
     )
     parser.add_argument(
         "--summary-file",
@@ -478,15 +658,26 @@ def main(argv: list[str] | None = None) -> int:
     bom_lines = group_components(components)
     clients = resolve_providers(args.providers)
 
+    cache_path = Path(args.cache_file) if args.cache_file else None
+    if cache_path and clients:
+        load_supplier_cache(cache_path, clients, ttl_hours=args.cache_ttl_hours)
+
     query_all_suppliers(bom_lines, clients)
+
+    if cache_path and clients:
+        save_supplier_cache(cache_path, clients)
 
     pcb_path = Path(args.pcb_file) if args.pcb_file else discover_pcb_file(repo_root)
     pcb_specs = parse_pcb_specs(pcb_path) if (pcb_path and pcb_path.is_file()) else None
     quantities = parse_quantities(args.quantities)
-    cost_estimates = estimate_jlcpcb_costs(
-        bom_lines,
-        pcb_specs=pcb_specs,
-        quantities=quantities,
+    cost_estimates = (
+        estimate_jlcpcb_costs(
+            bom_lines,
+            pcb_specs=pcb_specs,
+            quantities=quantities,
+        )
+        if clients
+        else []
     )
 
     report_md, payload = evaluate_and_render(
@@ -507,6 +698,11 @@ def main(argv: list[str] | None = None) -> int:
                 f"::warning title=LCSC Out of Stock ({item['code']})::"
                 f"{item['refs']} ({item['value']} / {item['mpn']}) has 0 stock on JLCPCB/LCSC."
             )
+        for item in payload["alerts"]["api_errors"]:
+            print(
+                f"::warning title=LCSC API Unavailable ({item['code']})::"
+                f"{item['refs']} ({item['value']}) could not be verified (JLCPCB/LCSC API unreachable)."
+            )
         for item in payload["alerts"]["low_stock"]:
             print(
                 f"::warning title=LCSC Low Stock ({item['code']})::"
@@ -516,6 +712,11 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"::warning title=Component Lifecycle Risk ({item['mpn']})::"
                 f"{item['refs']} ({item['value']}) flagged {', '.join(item['risks'])}."
+            )
+        for item in payload["alerts"]["unreferenced"]:
+            print(
+                f"::warning title=Unreferenced BOM Component::"
+                f"{item['refs']} ({item['value']} / {item['footprint']}) has no LCSC, MPN, Mouser, or DigiKey identifier."
             )
         for item in payload["alerts"]["no_lcsc"]:
             print(
@@ -541,7 +742,9 @@ def main(argv: list[str] | None = None) -> int:
         with open(gh_summary, "a", encoding="utf-8") as fh:
             fh.write("\n" + report_md)
 
-    if args.fail_on_oos and payload["alerts"]["oos"]:
+    if args.fail_on_oos and (payload["alerts"]["oos"] or payload["alerts"]["api_errors"]):
+        return 1
+    if args.fail_on_api_error and payload["alerts"]["api_errors"]:
         return 1
 
     return 0

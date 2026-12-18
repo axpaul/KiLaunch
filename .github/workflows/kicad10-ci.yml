@@ -23,7 +23,7 @@ on:
         type: string
         default: 'smt'
       strict_drc:
-        description: 'Faire echouer la CI si le DRC PCB remonte des erreurs ou des pistes non connectees'
+        description: 'Faire echouer la CI si le DRC PCB remonte des erreurs ou des pistes non connectees (toujours actif sur les tags de Release v*)'
         required: false
         type: boolean
         default: false
@@ -33,7 +33,7 @@ on:
         type: boolean
         default: false
       providers:
-        description: 'Fournisseurs BOM ("auto" ou liste separee par virgules : jlcpcb,mouser,digikey,octopart)'
+        description: 'Fournisseurs BOM ("auto", "none", ou liste separee par virgules : jlcpcb,mouser,digikey,octopart). Force a "none" par defaut si confidential=true.'
         required: false
         type: string
         default: 'auto'
@@ -48,7 +48,7 @@ on:
         type: number
         default: 500
       fail_on_oos:
-        description: 'Faire echouer la CI si un composant BOM monte est a 0 en stock sur JLCPCB/LCSC'
+        description: 'Faire echouer la CI si un composant BOM monte est a 0 en stock sur JLCPCB/LCSC ou si l API est indisponible'
         required: false
         type: boolean
         default: false
@@ -58,7 +58,7 @@ on:
         type: boolean
         default: true
       confidential:
-        description: 'Mode confidentiel : desactive GitHub Pages, les Releases et tout lien public ; conserve uniquement les artefacts Actions'
+        description: 'Mode confidentiel : desactive GitHub Pages, les Releases, tout lien public et les appels API fournisseurs par defaut ; conserve uniquement les artefacts Actions'
         required: false
         type: boolean
         default: false
@@ -68,7 +68,7 @@ on:
         type: boolean
         default: true
       publish_release:
-        description: 'Creer automatiquement une GitHub Release lors d un tag v* (ignore automatiquement si le depot est prive ou confidential=true)'
+        description: 'Creer automatiquement une GitHub Release immuable lors d un tag v* (ignore automatiquement si le depot est prive ou confidential=true)'
         required: false
         type: boolean
         default: true
@@ -78,7 +78,7 @@ on:
         type: string
         default: 'ghcr.io/inti-cmnb/kicad10_auto_full:1.9.1'
       kilaunch_ref:
-        description: 'Branche ou tag de axpaul/KiLaunch utilise pour charger les scripts et configs KiBot'
+        description: 'Branche, tag ou SHA de axpaul/KiLaunch pour les scripts et configs KiBot (doit correspondre a la ref utilisee dans uses: ...@<ref>)'
         required: false
         type: string
         default: 'v1'
@@ -99,13 +99,18 @@ on:
         description: 'Client Secret OAuth2 Octopart / Nexar API (optionnel)'
         required: false
 
+concurrency:
+  group: kilaunch-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.ref != 'refs/heads/main' }}
+
 jobs:
   # ---------------------------------------------------------------------------
-  # 1. ERC + Zone Fill Check + Hygiene SCH/PCB + DRC + Netlist + Exports KiBot
+  # 1. ERC + Zone Fill + BOM KiCad CLI + Hygiene SCH/PCB + DRC + Netlist + Exports KiBot
   # ---------------------------------------------------------------------------
   kibot-ci:
     name: KiCad 10 ERC / DRC & Manufacturing Exports
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
     container:
@@ -124,13 +129,16 @@ jobs:
 
       - name: Resolve KiCad project paths & KiBot configuration
         id: kibot_cfg
+        env:
+          INPUT_PROJECT_DIR: ${{ inputs.project_dir }}
+          INPUT_PROJECT_NAME: ${{ inputs.project_name }}
+          INPUT_ASSEMBLY_MODE: ${{ inputs.jlcpcb_assembly_mode }}
         run: |
-          PROJ_DIR="${{ inputs.project_dir }}"
-          PROJ_DIR="${PROJ_DIR%/}"
+          PROJ_DIR="${INPUT_PROJECT_DIR%/}"
           [ -z "$PROJ_DIR" ] && PROJ_DIR="."
 
-          SCH_PATH="${PROJ_DIR}/${{ inputs.project_name }}.kicad_sch"
-          PCB_PATH="${PROJ_DIR}/${{ inputs.project_name }}.kicad_pcb"
+          SCH_PATH="${PROJ_DIR}/${INPUT_PROJECT_NAME}.kicad_sch"
+          PCB_PATH="${PROJ_DIR}/${INPUT_PROJECT_NAME}.kicad_pcb"
 
           if [ ! -f "$SCH_PATH" ]; then
             echo "::error::Root schematic not found: $SCH_PATH"
@@ -141,7 +149,7 @@ jobs:
             exit 1
           fi
 
-          MODE="${{ inputs.jlcpcb_assembly_mode }}"
+          MODE="$INPUT_ASSEMBLY_MODE"
           if [ "$MODE" != "smt" ] && [ "$MODE" != "all" ]; then
             echo "::error::Invalid jlcpcb_assembly_mode '$MODE' (expected 'smt' or 'all')."
             exit 1
@@ -161,62 +169,92 @@ jobs:
             echo "Using unified KiLaunch config (auto copper layers, assembly_mode=$MODE): $CFG"
           fi
 
-          echo "proj_dir=$PROJ_DIR" >> "$GITHUB_OUTPUT"
-          echo "sch_path=$SCH_PATH" >> "$GITHUB_OUTPUT"
-          echo "pcb_path=$PCB_PATH" >> "$GITHUB_OUTPUT"
-          echo "config=$CFG" >> "$GITHUB_OUTPUT"
-          echo "use_local=$USE_LOCAL" >> "$GITHUB_OUTPUT"
-          echo "assembly_mode=$MODE" >> "$GITHUB_OUTPUT"
+          {
+            echo "proj_dir=$PROJ_DIR"
+            echo "sch_path=$SCH_PATH"
+            echo "pcb_path=$PCB_PATH"
+            echo "config=$CFG"
+            echo "use_local=$USE_LOCAL"
+            echo "assembly_mode=$MODE"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Run KiBot (ERC + Zone Check + Schematic PDF + BOM + iBoM + JLCPCB Pack + 3D)
+      - name: Run KiBot (ERC + Zone Refill + Schematic PDF + BOM + iBoM + JLCPCB Pack + 3D)
+        env:
+          USE_LOCAL: ${{ steps.kibot_cfg.outputs.use_local }}
+          ASSEMBLY_MODE: ${{ steps.kibot_cfg.outputs.assembly_mode }}
+          KIBOT_CONFIG: ${{ steps.kibot_cfg.outputs.config }}
+          SCH_PATH: ${{ steps.kibot_cfg.outputs.sch_path }}
+          PCB_PATH: ${{ steps.kibot_cfg.outputs.pcb_path }}
         run: |
-          SKIP_ARGS=""
-          if [ "${{ steps.kibot_cfg.outputs.use_local }}" = "false" ]; then
-            if [ "${{ steps.kibot_cfg.outputs.assembly_mode }}" = "all" ]; then
-              SKIP_ARGS="-i jlcpcb_bom_smt jlcpcb_cpl_smt"
+          SKIP_ARGS=()
+          if [ "$USE_LOCAL" = "false" ]; then
+            if [ "$ASSEMBLY_MODE" = "all" ]; then
+              SKIP_ARGS=(-i jlcpcb_bom_smt jlcpcb_cpl_smt)
             else
-              SKIP_ARGS="-i jlcpcb_bom_all jlcpcb_cpl_all"
+              SKIP_ARGS=(-i jlcpcb_bom_all jlcpcb_cpl_all)
             fi
           fi
-          kibot -c "${{ steps.kibot_cfg.outputs.config }}" \
-            -e "${{ steps.kibot_cfg.outputs.sch_path }}" \
-            -b "${{ steps.kibot_cfg.outputs.pcb_path }}" \
+          kibot -c "$KIBOT_CONFIG" \
+            -e "$SCH_PATH" \
+            -b "$PCB_PATH" \
             -d build \
-            ${SKIP_ARGS}
+            "${SKIP_ARGS[@]}"
+
+      - name: Export Structured BOM, Netlist, ERC & DRC Reports (KiCad CLI)
+        env:
+          SCH_PATH: ${{ steps.kibot_cfg.outputs.sch_path }}
+          PCB_PATH: ${{ steps.kibot_cfg.outputs.pcb_path }}
+          GENERATE_AI_CONTEXT: ${{ inputs.generate_ai_context }}
+        run: |
+          mkdir -p build/Reports
+          kicad-cli sch export bom \
+            --fields 'Reference,Value,Footprint,Datasheet,Description,Manufacturer,MPN,LCSC,Mouser,DigiKey,${DNP},${EXCLUDE_FROM_BOM},${EXCLUDE_FROM_BOARD}' \
+            --labels 'Reference,Value,Footprint,Datasheet,Description,Manufacturer,MPN,LCSC,Mouser,DigiKey,DNP,ExcludeFromBOM,ExcludeFromBoard' \
+            --group-by '' \
+            -o build/Reports/bom_kicad.csv "$SCH_PATH" || true
+          if [ "$GENERATE_AI_CONTEXT" = "true" ]; then
+            kicad-cli sch erc --format json -o build/Reports/erc.json "$SCH_PATH" || true
+            kicad-cli sch export netlist --format kicadxml -o build/Reports/netlist.xml "$SCH_PATH" || true
+          fi
+          kicad-cli pcb drc --refill-zones --format json -o build/Reports/drc.json "$PCB_PATH" || true
 
       - name: Check Stackup, SCH/PCB Sync & Custom CPL Footprints
+        env:
+          PROJ_DIR: ${{ steps.kibot_cfg.outputs.proj_dir }}
+          PROJECT_NAME: ${{ inputs.project_name }}
+          ASSEMBLY_MODE: ${{ steps.kibot_cfg.outputs.assembly_mode }}
+          STRICT_SYNC: ${{ inputs.strict_sync }}
         run: |
           mkdir -p build/Reports
-          EXTRA_FLAGS=""
-          if [ "${{ inputs.strict_sync }}" = "true" ]; then
-            EXTRA_FLAGS="--strict-sync"
+          EXTRA_FLAGS=()
+          if [ "$STRICT_SYNC" = "true" ]; then
+            EXTRA_FLAGS+=(--strict-sync)
+          fi
+          if [ -f build/Reports/bom_kicad.csv ]; then
+            EXTRA_FLAGS+=(--bom-csv build/Reports/bom_kicad.csv)
           fi
           python3 .kilaunch/scripts/check_pcb_hygiene.py \
-            --project-dir "${{ steps.kibot_cfg.outputs.proj_dir }}" \
-            --root-sch "${{ inputs.project_name }}.kicad_sch" \
-            --pcb "${{ inputs.project_name }}.kicad_pcb" \
-            --assembly-mode "${{ steps.kibot_cfg.outputs.assembly_mode }}" \
+            --project-dir "$PROJ_DIR" \
+            --root-sch "${PROJECT_NAME}.kicad_sch" \
+            --pcb "${PROJECT_NAME}.kicad_pcb" \
+            --assembly-mode "$ASSEMBLY_MODE" \
             --summary-file build/Reports/pcb_hygiene.md \
-            ${EXTRA_FLAGS}
-
-      - name: Export Structured ERC, Netlist & DRC Reports
-        run: |
-          mkdir -p build/Reports
-          kicad-cli sch erc --format json -o build/Reports/erc.json "${{ steps.kibot_cfg.outputs.sch_path }}" || true
-          kicad-cli sch export netlist --format kicadxml -o build/Reports/netlist.xml "${{ steps.kibot_cfg.outputs.sch_path }}" || true
-          kicad-cli pcb drc --format json -o build/Reports/drc.json "${{ steps.kibot_cfg.outputs.pcb_path }}" || true
+            "${EXTRA_FLAGS[@]}"
 
       - name: Analyze PCB DRC Report & Publish Summary
+        env:
+          STRICT_DRC: ${{ inputs.strict_drc }}
+          GITHUB_REF_STR: ${{ github.ref }}
         run: |
-          STRICT_FLAG=""
-          if [ "${{ inputs.strict_drc }}" = "true" ]; then
-            STRICT_FLAG="--strict"
+          STRICT_FLAGS=()
+          if [ "$STRICT_DRC" = "true" ] || [[ "$GITHUB_REF_STR" == refs/tags/v* ]]; then
+            STRICT_FLAGS+=(--strict)
           fi
           python3 .kilaunch/scripts/drc_summary.py \
             --drc-json build/Reports/drc.json \
             --summary-file build/Reports/drc_summary.md \
             --json-out build/Reports/drc_summary.json \
-            ${STRICT_FLAG}
+            "${STRICT_FLAGS[@]}"
 
       - name: Upload Hardware Build Artifacts
         uses: actions/upload-artifact@v4
@@ -230,7 +268,9 @@ jobs:
   # ---------------------------------------------------------------------------
   bom-stock:
     name: Multi-Supplier BOM Stock & JLCPCB Cost Check
+    needs: [kibot-ci]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     outputs:
@@ -241,25 +281,32 @@ jobs:
         id: repo_visibility
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO_FULL: ${{ github.repository }}
+          CONFIDENTIAL: ${{ inputs.confidential }}
+          PROJECT_NAME: ${{ inputs.project_name }}
+          GENERATE_AI_CONTEXT: ${{ inputs.generate_ai_context }}
         run: |
-          IS_PRIVATE=$(gh api "repos/${{ github.repository }}" --jq '.private' 2>/dev/null || echo "true")
+          IS_PRIVATE=$(gh api "repos/${REPO_FULL}" --jq '.private' 2>/dev/null || echo "true")
           if [ "$IS_PRIVATE" != "false" ]; then
             IS_PRIVATE="true"
           fi
-          echo "Repository private=$IS_PRIVATE, confidential=${{ inputs.confidential }}"
+          echo "Repository private=$IS_PRIVATE, confidential=$CONFIDENTIAL"
           echo "is_private=$IS_PRIVATE" >> "$GITHUB_OUTPUT"
 
-          if [ "$IS_PRIVATE" = "true" ] || [ "${{ inputs.confidential }}" = "true" ]; then
+          if [ "$IS_PRIVATE" = "true" ] || [ "$CONFIDENTIAL" = "true" ]; then
             {
               echo "## Mode prive / confidentiel actif"
               echo ""
-              echo "- **Visibilite depot** : prive=\`${IS_PRIVATE}\` · confidential=\`${{ inputs.confidential }}\`"
+              echo "- **Visibilite depot** : prive=\`${IS_PRIVATE}\` · confidential=\`${CONFIDENTIAL}\`"
               echo "- **Publication publique** : desactivee (aucun portail GitHub Pages, aucune Release publique, aucun lien externe expose)."
+              if [ "$CONFIDENTIAL" = "true" ]; then
+                echo "- **Appels API fournisseurs** : coupes par defaut en mode confidentiel (aucune reference BOM envoyee a l exterieur sauf surcharge explicite de \`providers\`)."
+              fi
               echo "- **Acces aux livrables** : telechargez les artefacts directement en bas de cette page GitHub Actions :"
-              echo "  - \`${{ inputs.project_name }}-build\` : Schema PDF, iBoM interactive HTML, BOM CSV/HTML, Pack JLCPCB (Gerbers/BOM/CPL), modele 3D STEP, rendus PNG, rapports DRC/ERC/hygiene."
-              echo "  - \`${{ inputs.project_name }}-lcsc-stock\` : rapport Markdown/JSON du stock multi-fournisseurs, estimation couts JLCPCB et paniers CSV."
-              if [ "${{ inputs.generate_ai_context }}" = "true" ]; then
-                echo "  - \`${{ inputs.project_name }}-ai-review\` : pack structure IA / RAG (prive dans les artefacts Actions)."
+              echo "  - \`${PROJECT_NAME}-build\` : Schema PDF, iBoM interactive HTML, BOM CSV/HTML, Pack JLCPCB (Gerbers/BOM/CPL), modele 3D STEP, rendus PNG, rapports DRC/ERC/hygiene."
+              echo "  - \`${PROJECT_NAME}-lcsc-stock\` : rapport Markdown/JSON du stock multi-fournisseurs, ordre de grandeur couts JLCPCB et paniers CSV."
+              if [ "$GENERATE_AI_CONTEXT" = "true" ]; then
+                echo "  - \`${PROJECT_NAME}-ai-review\` : pack structure IA / RAG (prive dans les artefacts Actions)."
               fi
               echo ""
             } >> "$GITHUB_STEP_SUMMARY"
@@ -275,10 +322,25 @@ jobs:
           ref: ${{ inputs.kilaunch_ref }}
           path: .kilaunch
 
+      - name: Download KiBot build outputs (authoritative BOM CSV)
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.project_name }}-build
+          path: build
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+
+      - name: Restore supplier quote cache
+        if: ${{ !inputs.confidential && inputs.providers != 'none' }}
+        uses: actions/cache@v4
+        with:
+          path: .kilaunch_cache
+          key: kilaunch-quotes-${{ inputs.project_name }}-${{ hashFiles('build/Reports/bom_kicad.csv') }}
+          restore-keys: |
+            kilaunch-quotes-${{ inputs.project_name }}-
 
       - name: Check Live Multi-Supplier Stock & Estimate JLCPCB Costs
         env:
@@ -287,27 +349,45 @@ jobs:
           DIGIKEY_CLIENT_SECRET: ${{ secrets.DIGIKEY_CLIENT_SECRET }}
           NEXAR_CLIENT_ID: ${{ secrets.NEXAR_CLIENT_ID }}
           NEXAR_CLIENT_SECRET: ${{ secrets.NEXAR_CLIENT_SECRET }}
+          INPUT_PROJECT_DIR: ${{ inputs.project_dir }}
+          PROJECT_NAME: ${{ inputs.project_name }}
+          INPUT_PROVIDERS: ${{ inputs.providers }}
+          CONFIDENTIAL: ${{ inputs.confidential }}
+          COST_QUANTITIES: ${{ inputs.cost_quantities }}
+          LOW_THRESHOLD: ${{ inputs.low_stock_threshold }}
+          FAIL_ON_OOS: ${{ inputs.fail_on_oos }}
         run: |
           mkdir -p sourcing_out/Reports sourcing_out/BOM/Carts
-          PROJ_DIR="${{ inputs.project_dir }}"
-          PROJ_DIR="${PROJ_DIR%/}"
+          PROJ_DIR="${INPUT_PROJECT_DIR%/}"
           [ -z "$PROJ_DIR" ] && PROJ_DIR="."
 
-          EXTRA_FLAGS=""
-          if [ "${{ inputs.fail_on_oos }}" = "true" ]; then
-            EXTRA_FLAGS="--fail-on-oos"
+          EFFECTIVE_PROVIDERS="$INPUT_PROVIDERS"
+          if [ "$CONFIDENTIAL" = "true" ] && [ "$EFFECTIVE_PROVIDERS" = "auto" ]; then
+            EFFECTIVE_PROVIDERS="none"
           fi
+
+          EXTRA_FLAGS=()
+          if [ "$FAIL_ON_OOS" = "true" ]; then
+            EXTRA_FLAGS+=(--fail-on-oos)
+          fi
+          if [ -f build/Reports/bom_kicad.csv ]; then
+            EXTRA_FLAGS+=(--bom-csv build/Reports/bom_kicad.csv)
+          fi
+          if [ "$EFFECTIVE_PROVIDERS" != "none" ]; then
+            EXTRA_FLAGS+=(--cache-file .kilaunch_cache/supplier_quotes.json)
+          fi
+
           python3 .kilaunch/scripts/check_lcsc_stock.py \
-            --project-dir "${PROJ_DIR}" \
-            --root-sch "${{ inputs.project_name }}.kicad_sch" \
-            --pcb-file "${PROJ_DIR}/${{ inputs.project_name }}.kicad_pcb" \
-            --providers "${{ inputs.providers }}" \
-            --quantities "${{ inputs.cost_quantities }}" \
-            --low-threshold "${{ inputs.low_stock_threshold }}" \
+            --project-dir "$PROJ_DIR" \
+            --root-sch "${PROJECT_NAME}.kicad_sch" \
+            --pcb-file "${PROJ_DIR}/${PROJECT_NAME}.kicad_pcb" \
+            --providers "$EFFECTIVE_PROVIDERS" \
+            --quantities "$COST_QUANTITIES" \
+            --low-threshold "$LOW_THRESHOLD" \
             --summary-file sourcing_out/Reports/lcsc_stock_report.md \
             --json-out sourcing_out/Reports/bom_sourcing.json \
             --export-carts-dir sourcing_out/BOM/Carts \
-            ${EXTRA_FLAGS}
+            "${EXTRA_FLAGS[@]}"
 
       - name: Upload BOM Sourcing & Cost Artifacts
         uses: actions/upload-artifact@v4
@@ -324,6 +404,7 @@ jobs:
     needs: [kibot-ci, bom-stock]
     if: inputs.generate_ai_context
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
 
@@ -356,19 +437,23 @@ jobs:
           path: build
 
       - name: Generate AI / RAG Review Bundle
+        env:
+          INPUT_PROJECT_DIR: ${{ inputs.project_dir }}
+          PROJECT_NAME: ${{ inputs.project_name }}
+          REPO_FULL: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
         run: |
-          PROJ_DIR="${{ inputs.project_dir }}"
-          PROJ_DIR="${PROJ_DIR%/}"
+          PROJ_DIR="${INPUT_PROJECT_DIR%/}"
           [ -z "$PROJ_DIR" ] && PROJ_DIR="."
 
           python3 .kilaunch/scripts/build_ai_context.py \
-            --project-dir "${PROJ_DIR}" \
+            --project-dir "$PROJ_DIR" \
             --build-dir build \
             --output-dir build/AI-Review \
-            --project-name "${{ inputs.project_name }}" \
-            --repo "${{ github.repository }}" \
-            --sha "${{ github.sha }}" \
-            --zip-out "build/AI-Review/${{ inputs.project_name }}-ai-review.zip"
+            --project-name "$PROJECT_NAME" \
+            --repo "$REPO_FULL" \
+            --sha "$COMMIT_SHA" \
+            --zip-out "build/AI-Review/${PROJECT_NAME}-ai-review.zip"
 
       - name: Upload AI / RAG Review Pack Artifact
         uses: actions/upload-artifact@v4
@@ -394,6 +479,7 @@ jobs:
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') &&
       github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       pages: write
@@ -427,6 +513,10 @@ jobs:
           path: build/AI-Review
 
       - name: Build static HTML portal (_site)
+        env:
+          PROJECT_NAME: ${{ inputs.project_name }}
+          REPO_FULL: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
         run: |
           python3 .kilaunch/scripts/build_pages_site.py \
             --build-dir build \
@@ -434,9 +524,9 @@ jobs:
             --drc-summary build/Reports/drc_summary.json \
             --sourcing-json build/Reports/bom_sourcing.json \
             --output-dir _site \
-            --project-name "${{ inputs.project_name }}" \
-            --repo "${{ github.repository }}" \
-            --sha "${{ github.sha }}"
+            --project-name "$PROJECT_NAME" \
+            --repo "$REPO_FULL" \
+            --sha "$COMMIT_SHA"
 
       - name: Setup GitHub Pages
         uses: actions/configure-pages@v5
@@ -450,6 +540,7 @@ jobs:
     name: Deploy Public Portal to GitHub Pages
     needs: [build-pages]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       pages: write
       id-token: write
@@ -466,7 +557,7 @@ jobs:
         uses: actions/deploy-pages@v4
 
   # ---------------------------------------------------------------------------
-  # 5. GitHub Release automatique sur tag v* (uniquement depot public & non confidentiel)
+  # 5. GitHub Release immuable sur tag v* (uniquement depot public & non confidentiel)
   # ---------------------------------------------------------------------------
   publish-release:
     name: Publish GitHub Release Assets
@@ -481,6 +572,7 @@ jobs:
       needs.bom-stock.outputs.is_private != 'true' &&
       startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
 
@@ -504,11 +596,17 @@ jobs:
           name: ${{ inputs.project_name }}-ai-review
           path: build/AI-Review
 
-      - name: Create or update GitHub Release
+      - name: Create immutable GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          REPO_FULL: ${{ github.repository }}
+          PROJECT_NAME: ${{ inputs.project_name }}
         run: |
+          if gh release view "$TAG" --repo "$REPO_FULL" >/dev/null 2>&1; then
+            echo "::error::Release '$TAG' already exists on $REPO_FULL. Refusing to overwrite immutable manufacturing assets (create a new tag such as ${TAG}.1 instead)."
+            exit 1
+          fi
           shopt -s nullglob
           ASSETS=(
             build/Schematic/*-schematic.pdf
@@ -522,11 +620,7 @@ jobs:
             build/3D/*.png
             build/AI-Review/*-ai-review.zip
           )
-          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${ASSETS[@]}" --clobber --repo "${{ github.repository }}"
-          else
-            gh release create "$TAG" "${ASSETS[@]}" \
-              --repo "${{ github.repository }}" \
-              --title "${{ inputs.project_name }} ${TAG}" \
-              --notes-file build/Reports/lcsc_stock_report.md
-          fi
+          gh release create "$TAG" "${ASSETS[@]}" \
+            --repo "$REPO_FULL" \
+            --title "${PROJECT_NAME} ${TAG}" \
+            --notes-file build/Reports/lcsc_stock_report.md

@@ -42,6 +42,7 @@ from suppliers import (  # noqa: E402
     PcbSpecs,
     discover_pcb_file,
     discover_schematics,
+    extract_bom_from_csv,
     extract_bom_from_schematics,
     extract_schematic_notes,
     parse_pcb_specs,
@@ -646,11 +647,15 @@ def build_ai_context_pack(
     schematics = (
         discover_schematics(project_dir, root_sch=root_sch) if project_dir.is_dir() else []
     )
-    components = (
-        extract_bom_from_schematics(project_dir, include_non_bom=True, root_sch=root_sch)
-        if schematics
-        else []
-    )
+    bom_kicad_csv = reports_dir / "bom_kicad.csv"
+    if bom_kicad_csv.is_file():
+        components = extract_bom_from_csv(bom_kicad_csv, include_non_bom=True)
+    else:
+        components = (
+            extract_bom_from_schematics(project_dir, include_non_bom=True, root_sch=root_sch)
+            if schematics
+            else []
+        )
     notes = extract_schematic_notes(project_dir, root_sch=root_sch) if schematics else []
     datasheets = discover_datasheets(project_dir) if project_dir.is_dir() else []
 

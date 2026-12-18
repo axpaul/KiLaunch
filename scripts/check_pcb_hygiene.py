@@ -23,7 +23,11 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from suppliers.bom_parser import extract_bom_from_schematics, find_balanced  # noqa: E402
+from suppliers.bom_parser import (  # noqa: E402
+    extract_bom_from_csv,
+    extract_bom_from_schematics,
+    find_balanced,
+)
 
 OFFICIAL_KICAD_FP_PREFIXES = (
     "Audio_Module",
@@ -116,11 +120,16 @@ def analyze_hygiene(
     project_dir: str | Path,
     root_sch: str | Path,
     pcb_path: str | Path,
+    *,
+    bom_csv: str | Path | None = None,
 ) -> dict[str, Any]:
     pcb_text = Path(pcb_path).read_text(encoding="utf-8")
     copper_layers = parse_pcb_copper_layers(pcb_text)
     pcb_fps = parse_pcb_footprints(pcb_text)
-    components = extract_bom_from_schematics(project_dir, root_sch=root_sch)
+    if bom_csv and Path(bom_csv).is_file():
+        components = extract_bom_from_csv(bom_csv)
+    else:
+        components = extract_bom_from_schematics(project_dir, root_sch=root_sch)
 
     sync_issues: list[tuple[str, str, str, str]] = []
     custom_fp_parts: list[tuple[str, str, str, str]] = []
@@ -203,6 +212,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root-sch", required=True, help="Root .kicad_sch filename or path")
     parser.add_argument("--pcb", required=True, help="Path to .kicad_pcb file")
     parser.add_argument("--assembly-mode", default="smt", choices=["smt", "all"])
+    parser.add_argument("--bom-csv", help="Optional KiCad CLI / KiBot BOM CSV (preferred single source of truth)")
     parser.add_argument("--strict-sync", action="store_true")
     parser.add_argument("--summary-file", help="Optional Markdown output path")
     args = parser.parse_args(argv)
@@ -211,7 +221,7 @@ def main(argv: list[str] | None = None) -> int:
     if not pcb_path.is_absolute():
         pcb_path = Path(args.project_dir) / pcb_path
 
-    report = analyze_hygiene(args.project_dir, args.root_sch, pcb_path)
+    report = analyze_hygiene(args.project_dir, args.root_sch, pcb_path, bom_csv=args.bom_csv)
     md = build_markdown(report, assembly_mode=args.assembly_mode)
     print(md)
 

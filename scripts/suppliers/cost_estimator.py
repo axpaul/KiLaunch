@@ -25,16 +25,17 @@ def parse_pcb_specs(pcb_path: str | Path) -> PcbSpecs:
     if copper_layers < 2:
         copper_layers = 4 if '"In1.Cu"' in txt else 2
 
-    # 2. Board bounding box from Edge.Cuts graphic primitives
+    # 2. Board bounding box from top-level Edge.Cuts graphic primitives (excluding footprint-local fp_*)
     xs: list[float] = []
     ys: list[float] = []
-    edge_pattern = re.compile(r"\((?:gr_line|gr_rect|gr_arc|gr_poly|gr_circle|fp_line|fp_rect)\b")
+    edge_pattern = re.compile(r"\n\t\((?:gr_line|gr_rect|gr_arc|gr_poly|gr_circle)\b")
     pos = 0
     for m in edge_pattern.finditer(txt):
         if m.start() < pos:
             continue
-        end = find_balanced(txt, m.start())
-        blk = txt[m.start() : end]
+        start = m.start() + 2  # points to '('
+        end = find_balanced(txt, start)
+        blk = txt[start:end]
         pos = end
         if '"Edge.Cuts"' not in blk:
             continue
@@ -136,6 +137,16 @@ def estimate_jlcpcb_bare_pcb_usd(pcb_specs: PcbSpecs | None, board_qty: int) -> 
     return round(max(35.00, 40.00 + area_m2_total * 195.0), 2)
 
 
+def _effective_order_qty(quote: SupplierQuote, needed_qty: int) -> int:
+    """Apply supplier minimum order quantity (MOQ) when present in quote.extra."""
+    raw_moq = (quote.extra or {}).get("min_order_qty", 1)
+    try:
+        moq = max(1, int(raw_moq))
+    except (TypeError, ValueError):
+        moq = 1
+    return max(needed_qty, moq)
+
+
 def estimate_jlcpcb_costs(
     bom_lines: list[dict[str, Any]],
     *,
@@ -182,27 +193,32 @@ def estimate_jlcpcb_costs(
             total_part_qty = qty_per_board * board_qty
             quotes = line.get("quotes") or {}
 
-            unit_price: float | None = None
+            line_cost: float | None = None
             jlc_q = quotes.get("jlcpcb")
             if jlc_q is not None:
-                unit_price = jlc_q.unit_price_for(total_part_qty)
+                order_qty = _effective_order_qty(jlc_q, total_part_qty)
+                unit_price = jlc_q.unit_price_for(order_qty)
+                if unit_price is not None:
+                    line_cost = unit_price * order_qty
 
-            if unit_price is None:
-                # Fallback to best unit price among other configured providers
-                other_prices = [
-                    q.unit_price_for(total_part_qty)
-                    for name, q in quotes.items()
-                    if name != "jlcpcb" and q is not None
-                ]
-                valid_other = [p for p in other_prices if p is not None]
-                if valid_other:
-                    unit_price = min(valid_other)
+            if line_cost is None:
+                # Fallback to best total line cost among other configured providers
+                other_costs: list[float] = []
+                for name, q in quotes.items():
+                    if name == "jlcpcb" or q is None:
+                        continue
+                    order_qty = _effective_order_qty(q, total_part_qty)
+                    unit_price = q.unit_price_for(order_qty)
+                    if unit_price is not None:
+                        other_costs.append(unit_price * order_qty)
+                if other_costs:
+                    line_cost = min(other_costs)
                     fallback_priced += 1
 
-            if unit_price is None:
+            if line_cost is None:
                 unpriced += 1
             else:
-                bom_total += unit_price * total_part_qty
+                bom_total += line_cost
 
         bom_total = round(bom_total, 2)
         pcb_fab = estimate_jlcpcb_bare_pcb_usd(pcb_specs, board_qty)
@@ -222,6 +238,8 @@ def estimate_jlcpcb_costs(
             notes.append(f"{fallback_priced} ligne(s) tarifee(s) hors JLCPCB")
         if sides > 1:
             notes.append("assemblage double face (Standard PCBA)")
+        if pcb_specs and pcb_specs.tht_count > 0:
+            notes.append(f"assemblage THT ({pcb_specs.tht_count} empreinte(s)) non chiffre")
 
         estimates.append(
             QuantityCostEstimate(
