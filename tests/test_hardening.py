@@ -59,6 +59,7 @@ class TestHardeningConfig(unittest.TestCase):
         self.assertNotIn("--clobber", txt)
         self.assertIn("timeout-minutes:", txt)
         self.assertIn("concurrency:", txt)
+        self.assertIn("shell: bash", txt)
         self.assertIn('EFFECTIVE_PROVIDERS="none"', txt)
         self.assertIn("bom_kicad.csv", txt)
 

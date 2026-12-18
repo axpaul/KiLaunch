@@ -103,6 +103,10 @@ concurrency:
   group: kilaunch-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.ref != 'refs/heads/main' }}
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   # ---------------------------------------------------------------------------
   # 1. ERC + Zone Fill + BOM KiCad CLI + Hygiene SCH/PCB + DRC + Netlist + Exports KiBot
