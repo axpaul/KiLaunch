@@ -11,6 +11,13 @@ on:
     - cron: '0 8 * * 1'
   workflow_dispatch:
     inputs:
+      jlcpcb_assembly_mode:
+        description: 'Mode assemblage JLCPCB (smt = CMS uniquement, all = CMS + THT)'
+        type: choice
+        options:
+          - smt
+          - all
+        default: smt
       strict_drc:
         description: 'Bloquer si le DRC PCB remonte des erreurs'
         type: boolean
@@ -19,10 +26,14 @@ on:
         description: 'Bloquer si un composant BOM est à 0 en stock sur LCSC'
         type: boolean
         default: false
+      confidential:
+        description: 'Mode confidentiel (artefacts Actions uniquement, sans Pages ni liens publics)'
+        type: boolean
+        default: false
 
 permissions:
-  contents: write   # nécessaire pour les GitHub Releases (tags v*)
-  pages: write      # nécessaire pour le portail public GitHub Pages
+  contents: write   # nécessaire pour les GitHub Releases (tags v* sur dépôts publics)
+  pages: write      # nécessaire pour le portail public GitHub Pages (dépôts publics)
   id-token: write   # nécessaire pour actions/deploy-pages
 
 jobs:
@@ -30,14 +41,16 @@ jobs:
     uses: axpaul/KiLaunch/.github/workflows/kicad10-ci.yml@v1
     with:
       project_name: MonProjetKiCad   # correspond à MonProjetKiCad.kicad_sch / .kicad_pcb
-      layers: auto                   # 'auto' (détection 2/4 couches), '2' ou '4'
+      project_dir: '.'               # optionnel : sous-dossier (ex: 'hardware/mainboard')
+      jlcpcb_assembly_mode: ${{ inputs.jlcpcb_assembly_mode || 'smt' }}
       providers: auto                # 'auto' active JLCPCB + tout fournisseur dont les secrets sont définis
       cost_quantities: '5,10,50'
       strict_drc: ${{ inputs.strict_drc || false }}
       fail_on_oos: ${{ inputs.fail_on_oos || false }}
       generate_ai_context: true      # génère l'artefact IA / RAG (AI-Review/)
-      publish_pages: true
-      publish_release: true
+      confidential: ${{ inputs.confidential || false }}
+      publish_pages: true            # ignoré automatiquement si le dépôt est privé ou confidential=true
+      publish_release: true          # ignoré automatiquement si le dépôt est privé ou confidential=true
       kilaunch_ref: v1
     # Décommenter pour transmettre les clés API optionnelles (Mouser, DigiKey, Octopart/Nexar)
     # définies dans Settings -> Secrets and variables -> Actions :

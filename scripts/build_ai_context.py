@@ -641,16 +641,25 @@ def build_ai_context_pack(
     erc_path = erc_json or (reports_dir / "erc.json")
     netlist_path = netlist_xml or (reports_dir / "netlist.xml")
 
-    schematics = discover_schematics(project_dir) if project_dir.is_dir() else []
+    candidate_root_sch = project_dir / f"{project_name}.kicad_sch"
+    root_sch = candidate_root_sch if candidate_root_sch.is_file() else None
+    schematics = (
+        discover_schematics(project_dir, root_sch=root_sch) if project_dir.is_dir() else []
+    )
     components = (
-        extract_bom_from_schematics(project_dir, include_non_bom=True)
+        extract_bom_from_schematics(project_dir, include_non_bom=True, root_sch=root_sch)
         if schematics
         else []
     )
-    notes = extract_schematic_notes(project_dir) if schematics else []
+    notes = extract_schematic_notes(project_dir, root_sch=root_sch) if schematics else []
     datasheets = discover_datasheets(project_dir) if project_dir.is_dir() else []
 
-    pcb_file = discover_pcb_file(project_dir) if project_dir.is_dir() else None
+    candidate_pcb = project_dir / f"{project_name}.kicad_pcb"
+    pcb_file = (
+        candidate_pcb
+        if candidate_pcb.is_file()
+        else (discover_pcb_file(project_dir) if project_dir.is_dir() else None)
+    )
     pcb_specs = parse_pcb_specs(pcb_file) if pcb_file else None
 
     sourcing_data: dict[str, Any] | None = None

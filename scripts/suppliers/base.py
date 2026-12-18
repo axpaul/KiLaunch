@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import abc
 import json
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -28,8 +29,9 @@ def http_json_request(
     json_body: dict[str, Any] | None = None,
     form_body: dict[str, str] | None = None,
     timeout: int = 15,
+    retries: int = 2,
 ) -> dict[str, Any]:
-    """Perform an HTTP request using urllib and decode the JSON response."""
+    """Perform an HTTP request using urllib with retry backoff on transient errors."""
     req_headers = dict(DEFAULT_HEADERS)
     if headers:
         req_headers.update(headers)
@@ -42,10 +44,25 @@ def http_json_request(
         data = urllib.parse.urlencode(form_body).encode("utf-8")
         req_headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
 
-    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8")
-    return json.loads(raw)
+    last_err: Exception | None = None
+    for attempt in range(retries + 1):
+        try:
+            req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8")
+            return json.loads(raw)
+        except urllib.error.HTTPError as exc:
+            last_err = exc
+            if 400 <= exc.code < 500 and exc.code != 429:
+                raise
+            if attempt < retries:
+                time.sleep(0.5 * (2**attempt))
+        except Exception as exc:
+            last_err = exc
+            if attempt < retries:
+                time.sleep(0.5 * (2**attempt))
+    assert last_err is not None
+    raise last_err
 
 
 def parse_price_value(raw: Any) -> float | None:

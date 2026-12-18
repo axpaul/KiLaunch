@@ -414,6 +414,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="KiCad project root directory (default: parent of scripts/).",
     )
     parser.add_argument(
+        "--root-sch",
+        help="Root .kicad_sch filename or path (traverses hierarchy and ignores orphan sheets).",
+    )
+    parser.add_argument(
         "--bom-csv",
         help="Optional BOM CSV path (default: auto-discover *.kicad_sch).",
     )
@@ -469,7 +473,7 @@ def main(argv: list[str] | None = None) -> int:
     components = (
         extract_bom_from_csv(args.bom_csv)
         if args.bom_csv
-        else extract_bom_from_schematics(repo_root)
+        else extract_bom_from_schematics(repo_root, root_sch=args.root_sch)
     )
     bom_lines = group_components(components)
     clients = resolve_providers(args.providers)
