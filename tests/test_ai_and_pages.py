@@ -230,10 +230,102 @@ class TestAiContextAndPages(unittest.TestCase):
                 "",
                 sourcing_json_path=str(sourcing_json),
             )
-            self.assertIn("<code>10k | 1% | 0.1W</code>", html_out)
-            self.assertIn("<code>RC0603|10K</code>", html_out)
+            self.assertIn('<code translate="no">10k | 1% | 0.1W</code>', html_out)
+            self.assertIn('<code translate="no">RC0603|10K</code>', html_out)
             self.assertIn("50,000", html_out)
             self.assertIn("badge-ok", html_out)
+
+    def test_pages_portal_renders_detailed_drc_groups_and_a11y(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            site_dir = Path(tmp) / "site"
+            reports = site_dir / "Reports"
+            reports.mkdir(parents=True)
+            (reports / "drc.json").write_text("{}", encoding="utf-8")
+            (reports / "drc_summary.md").write_text("## DRC\n", encoding="utf-8")
+            drc_summary_json = reports / "drc_summary.json"
+            drc_summary_json.write_text(
+                json.dumps(
+                    {
+                        "kicad_version": "10.0.0",
+                        "counts": {
+                            "errors": 0,
+                            "warnings": 2,
+                            "exclusions": 0,
+                            "unconnected_items": 0,
+                            "schematic_parity": 0,
+                            "design_errors": 0,
+                            "design_warnings": 1,
+                            "environment_findings": 1,
+                        },
+                        "groups": [
+                            {
+                                "type": "silk_overlap",
+                                "category": "violation",
+                                "severity": "warning",
+                                "scope": "design",
+                                "count": 1,
+                                "title": "Serigraphie qui se chevauche",
+                                "why": "Deux elements de serigraphie se touchent.",
+                                "fix": "Deplacer les references.",
+                                "known": True,
+                                "kicad_description": "Silkscreen clearance (0.08 mm)",
+                                "occurrences": [
+                                    {
+                                        "description": "Silkscreen clearance (0.08 mm)",
+                                        "items": [
+                                            {
+                                                "description": "Reference field of R12",
+                                                "x_mm": 10.5,
+                                                "y_mm": 20.25,
+                                            }
+                                        ],
+                                    }
+                                ],
+                                "truncated": 0,
+                            },
+                            {
+                                "type": "lib_footprint_issues",
+                                "category": "violation",
+                                "severity": "warning",
+                                "scope": "environment",
+                                "count": 1,
+                                "title": "Librairie d empreintes introuvable",
+                                "why": "Librairie absente du conteneur CI.",
+                                "fix": "Verifier fp-lib-table.",
+                                "known": True,
+                                "kicad_description": "The current configuration does not include the footprint library 'Connector_JST'",
+                                "occurrences": [],
+                                "truncated": 0,
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            html_out = build_pages_site.render_html(
+                "DrcDemo",
+                "axpaul/DrcDemo",
+                "abcdef1234",
+                str(site_dir),
+                "",
+                drc_json_path=str(drc_summary_json),
+            )
+            # Detailed DRC content
+            self.assertIn("Contrôle DRC PCB", html_out)
+            self.assertIn("Serigraphie qui se chevauche", html_out)
+            self.assertIn("Reference field of R12", html_out)
+            self.assertIn("(10.50, 20.25) mm", html_out)
+            self.assertIn("Environnement CI", html_out)
+            self.assertIn("Reports/drc.json", html_out)
+            self.assertIn("Reports/drc_summary.md", html_out)
+            self.assertIn('href="#drc"', html_out)
+            # Design & accessibility baseline
+            self.assertIn('class="skip-link"', html_out)
+            self.assertIn("tabular-nums", html_out)
+            self.assertIn("prefers-reduced-motion", html_out)
+            self.assertIn("prefers-color-scheme: light", html_out)
+            self.assertIn(":focus-visible", html_out)
+            self.assertIn('name="theme-color"', html_out)
 
 
 if __name__ == "__main__":

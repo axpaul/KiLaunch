@@ -211,6 +211,16 @@ jobs:
           GENERATE_AI_CONTEXT: ${{ inputs.generate_ai_context }}
         run: |
           mkdir -p build/Reports
+          # GitHub Actions overrides HOME=/github/home inside container jobs, hiding
+          # the global KiCad 10 library tables shipped under /root/.config/kicad/10.0.
+          if [ -d /root/.config/kicad/10.0 ]; then
+            mkdir -p "$HOME/.config/kicad/10.0"
+            for tbl in fp-lib-table sym-lib-table; do
+              if [ -f "/root/.config/kicad/10.0/$tbl" ] && [ ! -f "$HOME/.config/kicad/10.0/$tbl" ]; then
+                cp "/root/.config/kicad/10.0/$tbl" "$HOME/.config/kicad/10.0/$tbl"
+              fi
+            done
+          fi
           kicad-cli sch export bom \
             --fields 'Reference,Value,Footprint,Datasheet,Description,Manufacturer,MPN,LCSC,Mouser,DigiKey,${DNP},${EXCLUDE_FROM_BOM},${EXCLUDE_FROM_BOARD}' \
             --labels 'Reference,Value,Footprint,Datasheet,Description,Manufacturer,MPN,LCSC,Mouser,DigiKey,DNP,ExcludeFromBOM,ExcludeFromBoard' \
