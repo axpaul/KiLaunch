@@ -64,7 +64,7 @@ jobs:
             -e /tmp/kilaunch_fixtures/two_layer/Demo2L.kicad_sch \
             -b /tmp/kilaunch_fixtures/two_layer/Demo2L.kicad_pcb \
             -d /tmp/out_2l \
-            -i jlcpcb_bom_all jlcpcb_cpl_all step_3d pcb_render_top pcb_render_bottom
+            -i jlcpcb_bom_all jlcpcb_cpl_all step_3d glb_3d pcb_render_top pcb_render_bottom
           ls -la /tmp/out_2l/JLCPCB/Gerbers
           python3 - << 'EOF'
           import csv, glob, os
@@ -91,7 +91,7 @@ jobs:
             -e /tmp/kilaunch_fixtures/sub/six_layer/Demo6L.kicad_sch \
             -b /tmp/kilaunch_fixtures/sub/six_layer/Demo6L.kicad_pcb \
             -d /tmp/out_6l \
-            -i jlcpcb_bom_smt jlcpcb_cpl_smt step_3d pcb_render_top pcb_render_bottom
+            -i jlcpcb_bom_smt jlcpcb_cpl_smt step_3d glb_3d pcb_render_top pcb_render_bottom
           ls -la /tmp/out_6l/JLCPCB/Gerbers
           python3 - << 'EOF'
           import csv, glob, os
@@ -113,20 +113,14 @@ jobs:
 
       - name: Verify KiCad 10 GLB 3D web export
         run: |
-          kicad-cli pcb export glb \
-            --force \
-            --subst-models \
-            --no-dnp \
-            --include-tracks \
-            --include-pads \
-            --include-zones \
-            --include-silkscreen \
-            --include-soldermask \
-            -o /tmp/out_2l/Demo2L.glb \
-            /tmp/kilaunch_fixtures/two_layer/Demo2L.kicad_pcb
+          kibot -c kibot/kibot.yaml -s all \
+            -e /tmp/kilaunch_fixtures/two_layer/Demo2L.kicad_sch \
+            -b /tmp/kilaunch_fixtures/two_layer/Demo2L.kicad_pcb \
+            -d /tmp/out_2l \
+            glb_3d
           python3 - << 'EOF'
           from pathlib import Path
-          glb = Path('/tmp/out_2l/Demo2L.glb')
+          glb = Path('/tmp/out_2l/3D/Demo2L.glb')
           assert glb.is_file(), f'Missing GLB export: {glb}'
           header = glb.read_bytes()[:4]
           assert header == b'glTF', f'Invalid GLB header: {header!r}'
