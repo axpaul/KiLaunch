@@ -57,6 +57,11 @@ on:
         required: false
         type: boolean
         default: true
+      export_3d_glb:
+        description: 'Exporter le modele 3D Web GLB (vernis, serigraphie, pistes, pads, zones et composants) pour le viewer Three.js du portail'
+        required: false
+        type: boolean
+        default: true
       confidential:
         description: 'Mode confidentiel : desactive GitHub Pages, les Releases, tout lien public et les appels API fournisseurs par defaut ; conserve uniquement les artefacts Actions'
         required: false
@@ -208,18 +213,27 @@ jobs:
         env:
           SCH_PATH: ${{ steps.kibot_cfg.outputs.sch_path }}
           PCB_PATH: ${{ steps.kibot_cfg.outputs.pcb_path }}
+          PROJECT_NAME: ${{ inputs.project_name }}
           GENERATE_AI_CONTEXT: ${{ inputs.generate_ai_context }}
+          EXPORT_3D_GLB: ${{ inputs.export_3d_glb }}
         run: |
           mkdir -p build/Reports
           # GitHub Actions overrides HOME=/github/home inside container jobs, hiding
           # the global KiCad 10 library tables shipped under /root/.config/kicad/10.0.
           if [ -d /root/.config/kicad/10.0 ]; then
             mkdir -p "$HOME/.config/kicad/10.0"
-            for tbl in fp-lib-table sym-lib-table; do
+            for tbl in fp-lib-table sym-lib-table kicad_common.json; do
               if [ -f "/root/.config/kicad/10.0/$tbl" ] && [ ! -f "$HOME/.config/kicad/10.0/$tbl" ]; then
                 cp "/root/.config/kicad/10.0/$tbl" "$HOME/.config/kicad/10.0/$tbl"
               fi
             done
+          fi
+          if [ -d /usr/share/kicad/3dmodels ]; then
+            export KICAD6_3DMODEL_DIR="${KICAD6_3DMODEL_DIR:-/usr/share/kicad/3dmodels}"
+            export KICAD7_3DMODEL_DIR="${KICAD7_3DMODEL_DIR:-/usr/share/kicad/3dmodels}"
+            export KICAD8_3DMODEL_DIR="${KICAD8_3DMODEL_DIR:-/usr/share/kicad/3dmodels}"
+            export KICAD9_3DMODEL_DIR="${KICAD9_3DMODEL_DIR:-/usr/share/kicad/3dmodels}"
+            export KICAD10_3DMODEL_DIR="${KICAD10_3DMODEL_DIR:-/usr/share/kicad/3dmodels}"
           fi
           kicad-cli sch export bom \
             --fields 'Reference,Value,Footprint,Datasheet,Description,Manufacturer,MPN,LCSC,Mouser,DigiKey,${DNP},${EXCLUDE_FROM_BOM},${EXCLUDE_FROM_BOARD}' \
@@ -231,6 +245,31 @@ jobs:
             kicad-cli sch export netlist --format kicadxml -o build/Reports/netlist.xml "$SCH_PATH" || true
           fi
           kicad-cli pcb drc --refill-zones --format json -o build/Reports/drc.json "$PCB_PATH" || true
+          if [ "$EXPORT_3D_GLB" = "true" ]; then
+            mkdir -p build/3D
+            GLB_OUT="build/3D/${PROJECT_NAME}.glb"
+            if ! kicad-cli pcb export glb \
+              --force \
+              --subst-models \
+              --no-dnp \
+              --include-tracks \
+              --include-pads \
+              --include-zones \
+              --include-silkscreen \
+              --include-soldermask \
+              -o "$GLB_OUT" "$PCB_PATH"; then
+              echo "::warning::Full GLB export with tracks/zones failed; retrying without tracks/zones."
+              kicad-cli pcb export glb \
+                --force \
+                --subst-models \
+                --no-dnp \
+                --include-pads \
+                --include-silkscreen \
+                --include-soldermask \
+                -o "$GLB_OUT" "$PCB_PATH" || echo "::warning::GLB 3D export failed; portal will show static PNG renders only."
+            fi
+            [ -f "$GLB_OUT" ] && ls -lh "$GLB_OUT"
+          fi
 
       - name: Check Stackup, SCH/PCB Sync & Custom CPL Footprints
         env:
@@ -631,6 +670,7 @@ jobs:
             build/JLCPCB/*-JLCPCB-BOM.csv
             build/JLCPCB/*-JLCPCB-CPL.csv
             build/3D/*.step
+            build/3D/*.glb
             build/3D/*.png
             build/AI-Review/*-ai-review.zip
           )
