@@ -327,6 +327,81 @@ class TestAiContextAndPages(unittest.TestCase):
             self.assertIn(":focus-visible", html_out)
             self.assertIn('name="theme-color"', html_out)
 
+    def test_pages_portal_new_tabs_and_3d_glb_viewer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            site_dir = Path(tmp) / "site"
+            (site_dir / "BOM").mkdir(parents=True)
+            (site_dir / "Schematic").mkdir(parents=True)
+            (site_dir / "JLCPCB").mkdir(parents=True)
+            (site_dir / "3D").mkdir(parents=True)
+            (site_dir / "BOM" / "Demo-ibom.html").write_text("<html></html>", encoding="utf-8")
+            (site_dir / "BOM" / "Demo-bom.html").write_text("<html></html>", encoding="utf-8")
+            (site_dir / "Schematic" / "Demo-schematic.pdf").write_bytes(b"%PDF-1.4")
+            (site_dir / "JLCPCB" / "Demo-JLCPCB-Gerbers.zip").write_bytes(b"PK\x03\x04")
+            (site_dir / "3D" / "Demo.step").write_text("ISO-10303-21;", encoding="utf-8")
+            (site_dir / "3D" / "Demo.glb").write_bytes(b"glTF\x02\x00\x00\x00")
+            (site_dir / "3D" / "Demo-top.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            (site_dir / "3D" / "Demo-bottom.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+
+            html_with_glb = build_pages_site.render_html(
+                "Demo",
+                "axpaul/Demo",
+                "abcdef1234",
+                str(site_dir),
+                "",
+            )
+            # Header buttons: viewables open in new tab, binaries download
+            self.assertIn(
+                '<a class="btn btn-primary" href="BOM/Demo-ibom.html" target="_blank" rel="noopener">Ouvrir l&#x27;iBoM</a>',
+                html_with_glb,
+            )
+            self.assertIn(
+                '<a class="btn" href="Schematic/Demo-schematic.pdf" target="_blank" rel="noopener">Schéma PDF</a>',
+                html_with_glb,
+            )
+            self.assertIn(
+                '<a class="btn" href="JLCPCB/Demo-JLCPCB-Gerbers.zip" download>Gerbers JLCPCB</a>',
+                html_with_glb,
+            )
+            self.assertIn(
+                '<a class="btn" href="3D/Demo.step" download>Modèle 3D STEP</a>',
+                html_with_glb,
+            )
+            # Deliverables list: GLB download + HTML/PDF new tab
+            self.assertIn('<a href="3D/Demo.glb" download>Modèle 3D Web (GLB)</a>', html_with_glb)
+            self.assertIn(
+                '<a href="BOM/Demo-bom.html" target="_blank" rel="noopener">BOM ingénierie (HTML)</a>',
+                html_with_glb,
+            )
+            # Both 2D PNG renders preserved alongside interactive viewer
+            self.assertIn("3D/Demo-top.png", html_with_glb)
+            self.assertIn("3D/Demo-bottom.png", html_with_glb)
+            self.assertIn('id="viewer-3d-card"', html_with_glb)
+            self.assertIn('data-glb-url="3D/Demo.glb"', html_with_glb)
+            self.assertIn('type="importmap"', html_with_glb)
+            self.assertIn("three@0.170.0", html_with_glb)
+            self.assertIn("RoomEnvironment", html_with_glb)
+            self.assertIn("GLTFLoader", html_with_glb)
+            self.assertIn("OrbitControls", html_with_glb)
+            self.assertIn("logarithmicDepthBuffer", html_with_glb)
+            self.assertIn("kilaunch:tabchange", html_with_glb)
+            for label in ("Iso", "Dessus", "Dessous", "Réinitialiser", "Plein écran"):
+                self.assertIn(f">{label}</button>", html_with_glb)
+
+            # Without GLB: no importmap, no viewer card, static PNGs still rendered
+            (site_dir / "3D" / "Demo.glb").unlink()
+            html_no_glb = build_pages_site.render_html(
+                "Demo",
+                "axpaul/Demo",
+                "abcdef1234",
+                str(site_dir),
+                "",
+            )
+            self.assertNotIn('type="importmap"', html_no_glb)
+            self.assertNotIn('id="viewer-3d-card"', html_no_glb)
+            self.assertIn("3D/Demo-top.png", html_no_glb)
+            self.assertIn("3D/Demo-bottom.png", html_no_glb)
+
 
 if __name__ == "__main__":
     unittest.main()

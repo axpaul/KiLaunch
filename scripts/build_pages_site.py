@@ -464,6 +464,387 @@ def _render_drc_section(
     return section_html, badge_count
 
 
+VIEWER_3D_IMPORTMAP = r"""  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+    }
+  }
+  </script>"""
+
+VIEWER_3D_SCRIPT = r"""  <script type="module">
+    (function () {
+      var card = document.getElementById('viewer-3d-card');
+      if (!card) return;
+
+      var stage = document.getElementById('viewer-3d-stage');
+      var idleOverlay = card.querySelector('[data-viewer-idle]');
+      var loadingOverlay = card.querySelector('[data-viewer-loading]');
+      var errorOverlay = card.querySelector('[data-viewer-error]');
+      var progressText = card.querySelector('[data-viewer-progress-text]');
+      var progressBar = card.querySelector('[data-viewer-progress-bar]');
+      var errorText = card.querySelector('[data-viewer-error-text]');
+      var loadBtn = card.querySelector('[data-viewer-load]');
+      var presetBtns = Array.prototype.slice.call(card.querySelectorAll('[data-view-preset]'));
+      var resetBtn = card.querySelector('[data-view-action="reset"]');
+      var fsBtn = card.querySelector('[data-view-action="fullscreen"]');
+      var glbUrl = card.dataset.glbUrl || '';
+
+      if (fsBtn && !card.requestFullscreen) {
+        fsBtn.hidden = true;
+      }
+
+      var reducedMotionQuery = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+      var lightQuery = window.matchMedia ? window.matchMedia('(prefers-color-scheme: light)') : null;
+
+      var loadPromise = null;
+      var isReady = false;
+      var isVisible = true;
+      var rafId = 0;
+      var tween = null;
+      var viewer = null;
+      var currentPreset = 'iso';
+
+      function getBgColor() {
+        return lightQuery && lightQuery.matches ? 0xf4f4f5 : 0x19191b;
+      }
+
+      function showState(state) {
+        card.dataset.viewerState = state;
+        if (idleOverlay) idleOverlay.hidden = state !== 'idle';
+        if (loadingOverlay) loadingOverlay.hidden = state !== 'loading';
+        if (errorOverlay) errorOverlay.hidden = state !== 'error';
+      }
+
+      function updatePresetButtons(preset) {
+        currentPreset = preset;
+        presetBtns.forEach(function (b) {
+          b.setAttribute('aria-pressed', b.dataset.viewPreset === preset ? 'true' : 'false');
+        });
+      }
+
+      function setSize() {
+        if (!viewer || !stage) return;
+        var w = stage.clientWidth;
+        var h = stage.clientHeight;
+        if (w <= 0 || h <= 0) return;
+        viewer.camera.aspect = w / h;
+        viewer.camera.updateProjectionMatrix();
+        viewer.renderer.setSize(w, h, false);
+      }
+
+      function getPresetPosition(preset) {
+        if (!viewer) return null;
+        var d = viewer.fitDist;
+        var THREE = viewer.THREE;
+        if (preset === 'top') return new THREE.Vector3(0, 1.12 * d, 0.001 * d);
+        if (preset === 'bottom') return new THREE.Vector3(0, -1.12 * d, 0.001 * d);
+        return new THREE.Vector3(0.62 * d, 0.72 * d, 0.72 * d);
+      }
+
+      function setView(preset, instant) {
+        if (!viewer) return;
+        updatePresetButtons(preset);
+        var targetPos = getPresetPosition(preset);
+        var targetCenter = new viewer.THREE.Vector3(0, 0, 0);
+        if (!targetPos) return;
+        var snap = instant || (reducedMotionQuery && reducedMotionQuery.matches);
+        if (snap) {
+          tween = null;
+          viewer.camera.position.copy(targetPos);
+          viewer.controls.target.copy(targetCenter);
+          viewer.controls.update();
+          return;
+        }
+        tween = {
+          startTime: performance.now(),
+          duration: 280,
+          fromPos: viewer.camera.position.clone(),
+          toPos: targetPos,
+          fromTarget: viewer.controls.target.clone(),
+          toTarget: targetCenter
+        };
+      }
+
+      function tick(now) {
+        rafId = 0;
+        if (!viewer || !isVisible || document.hidden) return;
+        if (tween) {
+          var t = Math.min(1, (now - tween.startTime) / tween.duration);
+          var ease = 1 - Math.pow(1 - t, 3);
+          viewer.camera.position.lerpVectors(tween.fromPos, tween.toPos, ease);
+          viewer.controls.target.lerpVectors(tween.fromTarget, tween.toTarget, ease);
+          if (t >= 1) tween = null;
+        }
+        viewer.controls.update();
+        viewer.renderer.render(viewer.scene, viewer.camera);
+        rafId = window.requestAnimationFrame(tick);
+      }
+
+      function startLoop() {
+        if (!isReady || !isVisible || document.hidden || rafId) return;
+        rafId = window.requestAnimationFrame(tick);
+      }
+
+      function stopLoop() {
+        if (rafId) {
+          window.cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      }
+
+      function ensureLoaded() {
+        if (loadPromise) {
+          if (isReady) {
+            isVisible = true;
+            setSize();
+            startLoop();
+          }
+          return loadPromise;
+        }
+        if (!glbUrl) {
+          showState('error');
+          if (errorText) errorText.textContent = 'Fichier GLB introuvable pour cette carte.';
+          return Promise.resolve();
+        }
+        showState('loading');
+        if (progressText) progressText.textContent = 'Chargement du moteur 3D…';
+        if (progressBar) progressBar.style.width = '5%';
+
+        loadPromise = Promise.all([
+          import('three'),
+          import('three/addons/controls/OrbitControls.js'),
+          import('three/addons/loaders/GLTFLoader.js'),
+          import('three/addons/environments/RoomEnvironment.js')
+        ]).then(function (mods) {
+          var THREE = mods[0];
+          var OrbitControls = mods[1].OrbitControls;
+          var GLTFLoader = mods[2].GLTFLoader;
+          var RoomEnvironment = mods[3].RoomEnvironment;
+
+          var renderer = new THREE.WebGLRenderer({
+            antialias: true,
+            alpha: false,
+            logarithmicDepthBuffer: true,
+            powerPreference: 'high-performance'
+          });
+          renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+          renderer.outputColorSpace = THREE.SRGBColorSpace;
+          renderer.toneMapping = THREE.ACESFilmicToneMapping;
+          renderer.toneMappingExposure = 1.08;
+          renderer.domElement.setAttribute('aria-label', 'Modèle 3D interactif du PCB');
+          stage.appendChild(renderer.domElement);
+
+          var scene = new THREE.Scene();
+          scene.background = new THREE.Color(getBgColor());
+
+          var pmrem = new THREE.PMREMGenerator(renderer);
+          var envTarget = pmrem.fromScene(new RoomEnvironment(), 0.04);
+          scene.environment = envTarget.texture;
+          pmrem.dispose();
+
+          scene.add(new THREE.HemisphereLight(0xffffff, 0xb8c0cc, 0.75));
+          var topKey = new THREE.DirectionalLight(0xffffff, 1.15);
+          topKey.position.set(1.5, 2.5, 1.8);
+          scene.add(topKey);
+          var botFill = new THREE.DirectionalLight(0xeef4ff, 0.85);
+          botFill.position.set(-1.5, -2.2, -1.5);
+          scene.add(botFill);
+
+          var width = Math.max(stage.clientWidth, 1);
+          var height = Math.max(stage.clientHeight, 1);
+          var camera = new THREE.PerspectiveCamera(35, width / height, 0.001, 1000);
+          var controls = new OrbitControls(camera, renderer.domElement);
+          controls.enableDamping = true;
+          controls.dampingFactor = 0.08;
+          controls.screenSpacePanning = true;
+          controls.addEventListener('start', function () {
+            tween = null;
+          });
+
+          renderer.setSize(width, height, false);
+
+          if (lightQuery) {
+            var onThemeChange = function () {
+              scene.background.setHex(getBgColor());
+            };
+            if (lightQuery.addEventListener) lightQuery.addEventListener('change', onThemeChange);
+            else if (lightQuery.addListener) lightQuery.addListener(onThemeChange);
+          }
+
+          return new Promise(function (resolve, reject) {
+            var loader = new GLTFLoader();
+            loader.load(
+              glbUrl,
+              function (gltf) {
+                var model = gltf.scene;
+                var root = new THREE.Group();
+                root.add(model);
+
+                var initialBox = new THREE.Box3().setFromObject(model);
+                var initialSize = initialBox.getSize(new THREE.Vector3());
+                if (initialSize.z < initialSize.x * 0.5 && initialSize.z < initialSize.y * 0.5) {
+                  model.rotation.x = -Math.PI / 2;
+                }
+
+                model.traverse(function (obj) {
+                  if (!obj.isMesh || !obj.geometry || !obj.material) return;
+                  obj.geometry.computeBoundingBox();
+                  var mBox = obj.geometry.boundingBox;
+                  if (!mBox) return;
+                  var mSize = mBox.getSize(new THREE.Vector3());
+                  var minAxis = Math.min(mSize.x, mSize.y, mSize.z);
+                  var maxAxis = Math.max(mSize.x, mSize.y, mSize.z);
+                  if (maxAxis > 0 && minAxis < maxAxis * 0.005) {
+                    var mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+                    mats.forEach(function (mat) {
+                      if (mat && mat.side === THREE.FrontSide) {
+                        mat.side = THREE.DoubleSide;
+                        mat.needsUpdate = true;
+                      }
+                    });
+                  }
+                });
+
+                root.updateMatrixWorld(true);
+                var box = new THREE.Box3().setFromObject(root);
+                var center = box.getCenter(new THREE.Vector3());
+                var size = box.getSize(new THREE.Vector3());
+                model.position.sub(center);
+
+                scene.add(root);
+
+                var sphere = box.getBoundingSphere(new THREE.Sphere());
+                var radius = Math.max(sphere.radius, 1e-4);
+                var maxDim = Math.max(size.x, size.y, size.z, 1e-4);
+
+                camera.near = Math.max(maxDim * 0.002, 1e-4);
+                camera.far = maxDim * 100;
+                camera.updateProjectionMatrix();
+
+                var halfFovRad = THREE.MathUtils.degToRad(camera.fov) / 2;
+                var fitDist = (radius / Math.sin(halfFovRad)) * 1.18;
+
+                controls.minDistance = maxDim * 0.15;
+                controls.maxDistance = maxDim * 8;
+
+                viewer = {
+                  THREE: THREE,
+                  renderer: renderer,
+                  scene: scene,
+                  camera: camera,
+                  controls: controls,
+                  fitDist: fitDist
+                };
+                isReady = true;
+                showState('ready');
+                setSize();
+                setView('iso', true);
+                if (typeof ResizeObserver !== 'undefined') {
+                  var ro = new ResizeObserver(function () {
+                    setSize();
+                  });
+                  ro.observe(stage);
+                } else {
+                  window.addEventListener('resize', setSize);
+                }
+                startLoop();
+                resolve();
+              },
+              function (ev) {
+                if (ev && ev.lengthComputable && ev.total > 0) {
+                  var pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
+                  if (progressText) progressText.textContent = 'Chargement du modèle 3D… ' + pct + ' %';
+                  if (progressBar) progressBar.style.width = pct + '%';
+                }
+              },
+              function (err) {
+                reject(err);
+              }
+            );
+          });
+        }).catch(function () {
+          showState('error');
+          if (errorText) {
+            errorText.textContent = 'Impossible de charger la vue 3D interactive (réseau, WebGL ou fichier GLB indisponible).';
+          }
+          loadPromise = null;
+        });
+
+        return loadPromise;
+      }
+
+      if (loadBtn) {
+        loadBtn.addEventListener('click', function () {
+          isVisible = true;
+          ensureLoaded();
+        });
+      }
+
+      presetBtns.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          if (!isReady) return;
+          setView(btn.dataset.viewPreset || 'iso', false);
+        });
+      });
+
+      if (resetBtn) {
+        resetBtn.addEventListener('click', function () {
+          if (!isReady) return;
+          setView('iso', false);
+        });
+      }
+
+      if (fsBtn) {
+        fsBtn.addEventListener('click', function () {
+          if (!document.fullscreenElement) {
+            if (card.requestFullscreen) {
+              card.requestFullscreen().catch(function () {});
+            }
+          } else if (document.exitFullscreen) {
+            document.exitFullscreen().catch(function () {});
+          }
+        });
+        document.addEventListener('fullscreenchange', function () {
+          var isFs = document.fullscreenElement === card;
+          fsBtn.textContent = isFs ? 'Quitter' : 'Plein écran';
+          setSize();
+        });
+      }
+
+      window.addEventListener('kilaunch:tabchange', function (ev) {
+        var key = (ev && ev.detail && ev.detail.tab) || 'all';
+        if (key === 'rendus') {
+          isVisible = true;
+          ensureLoaded();
+          setSize();
+          startLoop();
+        } else if (key === 'all') {
+          isVisible = true;
+          if (isReady) {
+            setSize();
+            startLoop();
+          }
+        } else {
+          isVisible = false;
+          stopLoop();
+        }
+      });
+
+      document.addEventListener('visibilitychange', function () {
+        if (document.hidden) stopLoop();
+        else if (isReady && isVisible) startLoop();
+      });
+
+      if (window.__kilaunchActiveTab === 'rendus' || window.location.hash === '#rendus') {
+        isVisible = true;
+        ensureLoaded();
+      }
+    })();
+  </script>"""
+
+
 def render_html(project_name, repo, sha, site_dir, stock_md, drc_json_path="", sourcing_json_path=""):
     ibom = find_by_suffix(site_dir, "BOM", "-ibom.html")
     sch_pdf = find_by_suffix(site_dir, "Schematic", "-schematic.pdf")
@@ -475,6 +856,7 @@ def render_html(project_name, repo, sha, site_dir, stock_md, drc_json_path="", s
     mouser_csv = find_first(site_dir, ["BOM/Carts/mouser-bom.csv"])
     digikey_csv = find_first(site_dir, ["BOM/Carts/digikey-bom.csv"])
     step_3d = find_by_suffix(site_dir, "3D", ".step")
+    glb_3d = find_by_suffix(site_dir, "3D", ".glb")
     top_png = find_by_suffix(site_dir, "3D", "-top.png")
     bot_png = find_by_suffix(site_dir, "3D", "-bottom.png")
     ai_zip = find_by_suffix(site_dir, "AI-Review", "-ai-review.zip")
@@ -494,26 +876,87 @@ def render_html(project_name, repo, sha, site_dir, stock_md, drc_json_path="", s
     short_sha = sha[:7] if sha else ""
     repo_url = f"https://github.com/{repo}" if repo else ""
 
-    def action_btn(href, label, primary=False):
+    def action_btn(href, label, primary=False, new_tab=False, download=False):
         if not href:
             return ""
         cls = "btn btn-primary" if primary else "btn"
-        return f'<a class="{cls}" href="{html.escape(href)}">{html.escape(label)}</a>'
+        if new_tab:
+            attrs = ' target="_blank" rel="noopener"'
+        elif download:
+            attrs = " download"
+        else:
+            attrs = ""
+        return f'<a class="{cls}" href="{html.escape(href)}"{attrs}>{html.escape(label)}</a>'
 
     buttons_html = "\n".join(
         b
         for b in [
-            action_btn(ibom, "Ouvrir l'iBoM", primary=True),
-            action_btn(sch_pdf, "Schéma PDF"),
-            action_btn(gerbers_zip, "Gerbers JLCPCB"),
-            action_btn(step_3d, "Modèle 3D STEP"),
-            action_btn(ai_zip or ai_overview, "Pack revue IA"),
+            action_btn(ibom, "Ouvrir l'iBoM", primary=True, new_tab=True),
+            action_btn(sch_pdf, "Schéma PDF", new_tab=True),
+            action_btn(gerbers_zip, "Gerbers JLCPCB", download=True),
+            action_btn(step_3d, "Modèle 3D STEP", download=True),
+            action_btn(
+                ai_zip or ai_overview,
+                "Pack revue IA",
+                new_tab=not bool(ai_zip),
+                download=bool(ai_zip),
+            ),
         ]
         if b
     )
 
     renders_html = ""
-    if top_png or bot_png:
+    if top_png or bot_png or glb_3d:
+        viewer_card_html = ""
+        if glb_3d:
+            escaped_glb = html.escape(glb_3d)
+            escaped_step = html.escape(step_3d) if step_3d else ""
+            step_fallback_html = (
+                f'<a class="btn" href="{escaped_step}" download>Télécharger le modèle STEP</a>'
+                if step_3d
+                else ""
+            )
+            viewer_card_html = (
+                f'<div class="viewer-card" id="viewer-3d-card" data-viewer-state="idle" '
+                f'data-glb-url="{escaped_glb}" data-step-url="{escaped_step}">'
+                '<div class="viewer-bar">'
+                '<div class="viewer-title-group">'
+                '<span class="viewer-title">Vue 3D interactive</span>'
+                '<span class="viewer-hint">Glisser : pivoter · Molette : zoom · Clic droit : déplacer</span>'
+                "</div>"
+                '<div class="viewer-controls" role="group" aria-label="Contrôles de la vue 3D">'
+                '<button type="button" class="filter-btn" data-view-preset="iso" aria-pressed="true">Iso</button>'
+                '<button type="button" class="filter-btn" data-view-preset="top" aria-pressed="false">Dessus</button>'
+                '<button type="button" class="filter-btn" data-view-preset="bottom" aria-pressed="false">Dessous</button>'
+                '<button type="button" class="filter-btn" data-view-action="reset">Réinitialiser</button>'
+                '<button type="button" class="filter-btn" data-view-action="fullscreen">Plein écran</button>'
+                "</div>"
+                "</div>"
+                '<div class="viewer-stage" id="viewer-3d-stage">'
+                '<div class="viewer-overlay viewer-idle" data-viewer-idle>'
+                '<div class="viewer-idle-row">'
+                "<div>"
+                '<div class="viewer-idle-title">Modèle 3D interactif disponible (Three.js)</div>'
+                '<div class="hint">Chargement automatique dans l\'onglet Rendus 3D, ou cliquez pour l\'activer ici.</div>'
+                "</div>"
+                '<button type="button" class="btn btn-primary" data-viewer-load>Charger la vue 3D</button>'
+                "</div>"
+                "</div>"
+                '<div class="viewer-overlay viewer-loading" data-viewer-loading hidden>'
+                '<div class="viewer-status-text" data-viewer-progress-text>Chargement du modèle 3D…</div>'
+                '<div class="viewer-progress"><div class="viewer-progress-bar" data-viewer-progress-bar></div></div>'
+                "</div>"
+                '<div class="viewer-overlay viewer-error" data-viewer-error hidden>'
+                '<div class="viewer-status-text" data-viewer-error-text>Impossible de charger la vue 3D interactive.</div>'
+                '<div class="viewer-error-actions">'
+                f'<a class="btn" href="{escaped_glb}" download>Télécharger le modèle GLB</a>'
+                f"{step_fallback_html}"
+                "</div>"
+                "</div>"
+                "</div>"
+                "</div>"
+            )
+
         cards = []
         if top_png:
             cards.append(
@@ -527,33 +970,42 @@ def render_html(project_name, repo, sha, site_dir, stock_md, drc_json_path="", s
                 f'<img src="{html.escape(bot_png)}" alt="Rendu 3D face dessous du PCB" loading="eager"></a>'
                 f"<figcaption>Face dessous</figcaption></figure>"
             )
+        cards_grid_html = f'<div class="renders">{"".join(cards)}</div>' if cards else ""
         renders_html = (
             '<section id="rendus" class="panel" data-tab-panel="rendus">'
             "<h2>Rendus 3D</h2>"
-            f'<div class="renders">{"".join(cards)}</div>'
+            f'<div class="renders-stack">{viewer_card_html}{cards_grid_html}</div>'
             "</section>"
         )
 
     drc_html, drc_badge_count = _render_drc_section(drc_data, site_dir)
 
+    def _file_list_items(entries):
+        items = []
+        for label, path, mode in entries:
+            if not path:
+                continue
+            attrs = ' target="_blank" rel="noopener"' if mode == "tab" else " download"
+            items.append(
+                f'<li><a href="{html.escape(path)}"{attrs}>{html.escape(label)}</a>'
+                f'<code translate="no">{html.escape(path)}</code></li>'
+            )
+        return "".join(items)
+
     downloads = [
-        ("Schéma électrique (PDF)", sch_pdf),
-        ("BOM interactive (HTML)", ibom),
-        ("BOM ingénierie (HTML)", bom_html),
-        ("BOM ingénierie (CSV)", bom_csv),
-        ("Pack Gerbers et perçage JLCPCB (ZIP)", gerbers_zip),
-        ("BOM assemblage JLCPCB (CSV)", jlc_bom),
-        ("Pick & Place CPL JLCPCB (CSV)", jlc_cpl),
-        ("Panier BOM Mouser (CSV)", mouser_csv),
-        ("Panier BOM DigiKey (CSV)", digikey_csv),
-        ("Modèle 3D mécanique (STEP)", step_3d),
+        ("Schéma électrique (PDF)", sch_pdf, "tab"),
+        ("BOM interactive (HTML)", ibom, "tab"),
+        ("BOM ingénierie (HTML)", bom_html, "tab"),
+        ("BOM ingénierie (CSV)", bom_csv, "download"),
+        ("Pack Gerbers et perçage JLCPCB (ZIP)", gerbers_zip, "download"),
+        ("BOM assemblage JLCPCB (CSV)", jlc_bom, "download"),
+        ("Pick & Place CPL JLCPCB (CSV)", jlc_cpl, "download"),
+        ("Panier BOM Mouser (CSV)", mouser_csv, "download"),
+        ("Panier BOM DigiKey (CSV)", digikey_csv, "download"),
+        ("Modèle 3D mécanique (STEP)", step_3d, "download"),
+        ("Modèle 3D Web (GLB)", glb_3d, "download"),
     ]
-    dl_items = "".join(
-        f'<li><a href="{html.escape(path)}">{html.escape(label)}</a>'
-        f'<code translate="no">{html.escape(path)}</code></li>'
-        for label, path in downloads
-        if path
-    )
+    dl_items = _file_list_items(downloads)
     downloads_html = (
         '<section id="livrables" class="panel" data-tab-panel="livrables">'
         "<h2>Livrables de fabrication et documentation</h2>"
@@ -564,17 +1016,12 @@ def render_html(project_name, repo, sha, site_dir, stock_md, drc_json_path="", s
     )
 
     ai_links = [
-        ("Archive complète revue IA / RAG (ZIP)", ai_zip),
-        ("Dossier de synthèse (Markdown)", ai_overview),
-        ("Manifeste structuré (JSON)", ai_manifest),
-        ("Chunks RAG pré-découpés (JSONL)", ai_chunks),
+        ("Archive complète revue IA / RAG (ZIP)", ai_zip, "download"),
+        ("Dossier de synthèse (Markdown)", ai_overview, "tab"),
+        ("Manifeste structuré (JSON)", ai_manifest, "tab"),
+        ("Chunks RAG pré-découpés (JSONL)", ai_chunks, "tab"),
     ]
-    ai_items = "".join(
-        f'<li><a href="{html.escape(path)}">{html.escape(label)}</a>'
-        f'<code translate="no">{html.escape(path)}</code></li>'
-        for label, path in ai_links
-        if path
-    )
+    ai_items = _file_list_items(ai_links)
     ai_html = (
         '<section id="ia" class="panel" data-tab-panel="livrables">'
         "<h2>Pack d'analyse IA / RAG</h2>"
@@ -822,6 +1269,9 @@ def render_html(project_name, repo, sha, site_dir, stock_md, drc_json_path="", s
     )
     meta_html = " · ".join(meta_parts)
 
+    viewer_importmap_html = f"\n{VIEWER_3D_IMPORTMAP}" if glb_3d else ""
+    viewer_script_html = f"\n{VIEWER_3D_SCRIPT}" if glb_3d else ""
+
     return f"""<!DOCTYPE html>
 <html lang="fr">
 <head>
@@ -830,7 +1280,7 @@ def render_html(project_name, repo, sha, site_dir, stock_md, drc_json_path="", s
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#141415" media="(prefers-color-scheme: dark)">
   <meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)">
-  <title>{html.escape(project_name)} — Livrables matériels (KiLaunch)</title>
+  <title>{html.escape(project_name)} — Livrables matériels (KiLaunch)</title>{viewer_importmap_html}
   <style>
     :root {{
       --bg: #141415;
@@ -1090,7 +1540,135 @@ def render_html(project_name, repo, sha, site_dir, stock_md, drc_json_path="", s
       color: var(--text-secondary);
       max-width: 72ch;
     }}
+    .renders-stack {{
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }}
+    .viewer-card {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+    }}
+    .viewer-card[data-viewer-state="idle"] {{ order: 2; }}
+    .viewer-card:not([data-viewer-state="idle"]) {{ order: 0; }}
+    .viewer-card:fullscreen {{
+      border-radius: 0;
+      border: none;
+      height: 100vh;
+    }}
+    .viewer-card:fullscreen .viewer-stage {{
+      flex: 1;
+      height: auto;
+    }}
+    .viewer-bar {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface);
+    }}
+    .viewer-card[data-viewer-state="idle"] .viewer-bar {{
+      display: none;
+    }}
+    .viewer-title-group {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 8px 12px;
+    }}
+    .viewer-title {{
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--text);
+    }}
+    .viewer-hint {{
+      font-size: 12px;
+      color: var(--muted);
+    }}
+    .viewer-controls {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }}
+    .viewer-stage {{
+      position: relative;
+      width: 100%;
+      height: 520px;
+      background: var(--raised);
+    }}
+    .viewer-card[data-viewer-state="idle"] .viewer-stage {{
+      height: auto;
+      background: var(--surface);
+    }}
+    .viewer-stage canvas {{
+      display: block;
+      width: 100%;
+      height: 100%;
+      outline: none;
+      touch-action: none;
+    }}
+    .viewer-overlay[hidden] {{ display: none !important; }}
+    .viewer-idle-row {{
+      padding: 14px 16px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }}
+    .viewer-idle-title {{
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--text);
+      margin-bottom: 2px;
+    }}
+    .viewer-loading,
+    .viewer-error {{
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      padding: 24px;
+      text-align: center;
+      background: var(--raised);
+    }}
+    .viewer-status-text {{
+      font-size: 13px;
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+    }}
+    .viewer-progress {{
+      width: min(260px, 80%);
+      height: 3px;
+      background: var(--border-strong);
+      border-radius: 999px;
+      overflow: hidden;
+    }}
+    .viewer-progress-bar {{
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+      transition: width 120ms linear;
+    }}
+    .viewer-error-actions {{
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 8px;
+    }}
     .renders {{
+      order: 1;
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
       gap: 16px;
@@ -1350,6 +1928,7 @@ def render_html(project_name, repo, sha, site_dir, stock_md, drc_json_path="", s
       .btn {{ min-height: 44px; }}
       .tab {{ min-height: 40px; }}
       .filter-btn {{ min-height: 40px; }}
+      .viewer-stage {{ height: 380px; }}
       .drc-dl {{ grid-template-columns: 1fr; gap: 4px; }}
       .drc-dl dt {{ margin-top: 8px; }}
       .drc-dl dt:first-child {{ margin-top: 0; }}
@@ -1387,6 +1966,7 @@ def render_html(project_name, repo, sha, site_dir, stock_md, drc_json_path="", s
       var hashToTab = {{ '#tout': 'all', '#rendus': 'rendus', '#drc': 'drc', '#livrables': 'livrables', '#ia': 'livrables', '#couts': 'bom', '#bom': 'bom' }};
 
       function applyTab(key) {{
+        window.__kilaunchActiveTab = key;
         tabs.forEach(function (t) {{
           if (t.dataset.tab === key) t.setAttribute('aria-current', 'page');
           else t.removeAttribute('aria-current');
@@ -1394,6 +1974,7 @@ def render_html(project_name, repo, sha, site_dir, stock_md, drc_json_path="", s
         panels.forEach(function (p) {{
           p.hidden = key !== 'all' && p.dataset.tabPanel !== key;
         }});
+        window.dispatchEvent(new CustomEvent('kilaunch:tabchange', {{ detail: {{ tab: key }} }}));
       }}
 
       function syncFromHash() {{
@@ -1424,7 +2005,7 @@ def render_html(project_name, repo, sha, site_dir, stock_md, drc_json_path="", s
         }});
       }});
     }})();
-  </script>
+  </script>{viewer_script_html}
 </body>
 </html>
 """

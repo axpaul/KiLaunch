@@ -110,3 +110,25 @@ jobs:
           assert bom_refs == {'R1', 'J1'}, f'Expected R1+J1 in ALL BOM, got {bom_refs}'
           assert cpl_refs == {'R1', 'J1'}, f'Expected R1+J1 in ALL CPL, got {cpl_refs}'
           EOF
+
+      - name: Verify KiCad 10 GLB 3D web export
+        run: |
+          kicad-cli pcb export glb \
+            --force \
+            --subst-models \
+            --no-dnp \
+            --include-tracks \
+            --include-pads \
+            --include-zones \
+            --include-silkscreen \
+            --include-soldermask \
+            -o /tmp/out_2l/Demo2L.glb \
+            /tmp/kilaunch_fixtures/two_layer/Demo2L.kicad_pcb
+          python3 - << 'EOF'
+          from pathlib import Path
+          glb = Path('/tmp/out_2l/Demo2L.glb')
+          assert glb.is_file(), f'Missing GLB export: {glb}'
+          header = glb.read_bytes()[:4]
+          assert header == b'glTF', f'Invalid GLB header: {header!r}'
+          print(f'GLB OK: {glb} ({glb.stat().st_size} bytes)')
+          EOF

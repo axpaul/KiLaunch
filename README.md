@@ -5,10 +5,10 @@ Pipeline **CI/CD matérielle réutilisable** pour projets **KiCad 10** sur GitHu
 Au lieu de dupliquer les fichiers KiBot, scripts Python et workflows dans chaque carte électronique, **KiLaunch** centralise toute la chaîne en un seul dépôt :
 
 - **Contrôles automatiques** : ERC schéma (bloquant) + rapport DRC PCB analysé par [`scripts/drc_summary.py`](scripts/drc_summary.py) dans le *Job Summary*.
-- **Exports de fabrication (KiBot / KiCad 10)** : schéma PDF, **iBoM interactive**, BOM ingénierie CSV/HTML, pack **JLCPCB** (Gerbers + Drill `.zip`, BOM LCSC, CPL avec rotations), paniers CSV **Mouser / DigiKey**, modèle **STEP 3D** et rendus **PNG Top/Bottom**.
+- **Exports de fabrication (KiBot / KiCad 10)** : schéma PDF, **iBoM interactive**, BOM ingénierie CSV/HTML, pack **JLCPCB** (Gerbers + Drill `.zip`, BOM LCSC, CPL avec rotations), paniers CSV **Mouser / DigiKey**, modèle **STEP 3D**, modèle **GLB 3D Web** et rendus **PNG Top/Bottom**.
 - **Sourcing multi-fournisseurs & estimation des coûts JLCPCB** : interroge **JLCPCB / LCSC** (sans clé) et, si les secrets sont configurés, **Mouser**, **DigiKey** et **Octopart (Nexar)** ; estime le coût BOM + PCB + assemblage SMT pour plusieurs quantités (`5, 10, 50`).
 - **Pack d'artefacts IA / RAG (`AI-Review/`)** : génère automatiquement des dossiers Markdown synthétiques, netlist XML normalisée, résumés ERC/DRC, coûts DFM, `manifest.json` et `chunks.jsonl` pré-découpé pour faciliter la revue technique par une IA.
-- **Portail public GitHub Pages** *(sur `main`)* : rend l'iBoM interactive, le schéma PDF, le statut DRC, les rendus 3D, le stock, les coûts estimés, le pack IA/RAG et les Gerbers accessibles à **tout le monde sans compte GitHub** (`https://<user>.github.io/<repo>/`).
+- **Portail public GitHub Pages** *(sur `main`)* : rend l'iBoM interactive, le schéma PDF (ouverts dans un nouvel onglet), le statut DRC, les rendus 3D statiques (PNG) complétés d'une **vue 3D interactive Three.js** (chargée automatiquement dans l'onglet *Rendus 3D*), le stock, les coûts estimés, le pack IA/RAG et les Gerbers accessibles à **tout le monde sans compte GitHub** (`https://<user>.github.io/<repo>/`).
 - **GitHub Releases automatiques** *(sur tag `v*`)* : archive de façon permanente les fichiers figés de fabrication pour chaque révision matérielle.
 
 ---
@@ -102,6 +102,7 @@ jobs:
 | `low_stock_threshold` | `500` | Seuil d'avertissement stock faible JLCPCB / LCSC |
 | `fail_on_oos` | `false` | `true` pour bloquer la CI si un composant monté est à `0` en stock ou si l'API JLCPCB/LCSC est indisponible |
 | `generate_ai_context` | `true` | Génère l'artefact `AI-Review/` (Markdown, JSON, `chunks.jsonl`, ZIP) |
+| `export_3d_glb` | `true` | Exporte le modèle 3D Web `3D/<project_name>.glb` (vernis, sérigraphie, pistes, pads, zones, composants) pour la vue Three.js du portail |
 | `confidential` | `false` | `true` pour forcer le mode confidentiel (artefacts Actions uniquement, sans Pages, sans Releases et sans appels API fournisseurs par défaut) |
 | `publish_pages` | `true` | Déploie le portail statique sur GitHub Pages sur `main` (ignoré automatiquement si dépôt privé ou `confidential=true`) |
 | `publish_release` | `true` | Crée une GitHub Release immuable sur tag `v*` (ignoré automatiquement si dépôt privé ou `confidential=true`) |

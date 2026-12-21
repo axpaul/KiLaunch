@@ -45,7 +45,7 @@ class TestHardeningConfig(unittest.TestCase):
 
         self.assertNotIn("kicad10_auto_full:latest", txt)
         self.assertIn("ghcr.io/inti-cmnb/kicad10_auto_full:1.9.1", txt)
-        for inp in ("project_dir:", "jlcpcb_assembly_mode:", "confidential:", "strict_sync:", "docker_image:"):
+        for inp in ("project_dir:", "jlcpcb_assembly_mode:", "confidential:", "strict_sync:", "docker_image:", "export_3d_glb:"):
             self.assertIn(inp, txt)
 
         m = re.search(r"kilaunch_ref:[\s\S]{0,300}?default:\s*'([^']+)'", txt)
@@ -55,6 +55,7 @@ class TestHardeningConfig(unittest.TestCase):
         self.assertIn("!inputs.confidential", txt)
         self.assertIn("needs.bom-stock.outputs.is_private != 'true'", txt)
         self.assertIn("--refill-zones", txt)
+        self.assertIn("kicad-cli pcb export glb", txt)
         self.assertIn('[[ "$GITHUB_REF_STR" == refs/tags/v* ]]', txt)
         self.assertNotIn("--clobber", txt)
         self.assertIn("timeout-minutes:", txt)
@@ -72,6 +73,7 @@ class TestHardeningConfig(unittest.TestCase):
             ".github/workflows/kicad10-ci.yml",
             ".github/workflows/test.yml",
             "scripts/check_pcb_hygiene.py",
+            "scripts/build_pages_site.py",
             "ROADMAP.md",
         ):
             with open(os.path.join(REPO_ROOT, rel), encoding="utf-8") as fh:
