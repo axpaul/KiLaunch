@@ -509,6 +509,9 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
       var pendingFrames = 0;
       var tween = null;
       var viewer = null;
+      var resizeObserver = null;
+      var lastW = 0;
+      var lastH = 0;
       var currentPreset = 'iso';
 
       function getBgColor() {
@@ -518,6 +521,7 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
       function showState(state) {
         card.dataset.viewerState = state;
         if (idleOverlay) idleOverlay.hidden = state !== 'idle';
+        if (stage) stage.hidden = state === 'idle';
         if (loadingOverlay) loadingOverlay.hidden = state !== 'loading';
         if (errorOverlay) errorOverlay.hidden = state !== 'error';
         if (viewer && viewer.renderer) {
@@ -533,10 +537,14 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
       }
 
       function setSize() {
-        if (!viewer || !stage) return;
+        if (!viewer || !stage || !isReady || isClosed || !isVisible || stage.hidden || card.dataset.viewerState !== 'ready') {
+          return;
+        }
         var w = stage.clientWidth;
         var h = stage.clientHeight;
-        if (w <= 0 || h <= 0) return;
+        if (w <= 0 || h <= 0 || (w === lastW && h === lastH)) return;
+        lastW = w;
+        lastH = h;
         viewer.camera.aspect = w / h;
         viewer.camera.updateProjectionMatrix();
         viewer.renderer.setSize(w, h, false);
@@ -616,6 +624,11 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
         isVisible = false;
         tween = null;
         pendingFrames = 0;
+        lastW = 0;
+        lastH = 0;
+        if (resizeObserver && stage) {
+          resizeObserver.unobserve(stage);
+        }
         stopLoop();
         if (document.fullscreenElement === card && document.exitFullscreen) {
           document.exitFullscreen().catch(function () {});
@@ -884,6 +897,11 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
         isVisible = true;
         if (isReady && viewer) {
           showState('ready');
+          lastW = 0;
+          lastH = 0;
+          if (resizeObserver && stage) {
+            resizeObserver.observe(stage);
+          }
           setSize();
           requestRender(2);
           return Promise.resolve();
@@ -1032,10 +1050,12 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
                   };
                   isReady = true;
                   if (typeof ResizeObserver !== 'undefined') {
-                    var ro = new ResizeObserver(function () {
+                    resizeObserver = new ResizeObserver(function () {
                       setSize();
                     });
-                    ro.observe(stage);
+                    if (!isClosed) {
+                      resizeObserver.observe(stage);
+                    }
                   } else {
                     window.addEventListener('resize', setSize);
                   }
@@ -1044,6 +1064,8 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
                     if (loadBtn) loadBtn.textContent = 'Rouvrir la vue 3D';
                   } else {
                     showState('ready');
+                    lastW = 0;
+                    lastH = 0;
                     setSize();
                     setView('iso', true);
                     requestRender(3);
@@ -1232,6 +1254,15 @@ def render_html(project_name, repo, sha, site_dir, stock_md, drc_json_path="", s
                 f'<div class="viewer-card" id="viewer-3d-card" data-viewer-state="idle" '
                 f'data-glb-url="{escaped_glb}" data-step-url="{escaped_step}" '
                 f'data-tex-top-url="{escaped_tex_top}" data-tex-bottom-url="{escaped_tex_bot}">'
+                '<div class="viewer-idle" data-viewer-idle>'
+                '<div class="viewer-idle-row">'
+                "<div>"
+                '<div class="viewer-idle-title">Modèle 3D interactif disponible (Three.js)</div>'
+                '<div class="hint">Chargement automatique dans l\'onglet Rendus 3D, ou cliquez pour l\'activer ici</div>'
+                "</div>"
+                '<button type="button" class="btn btn-primary" data-viewer-load>Charger la vue 3D</button>'
+                "</div>"
+                "</div>"
                 '<div class="viewer-bar">'
                 '<div class="viewer-title-group">'
                 '<span class="viewer-title">Vue 3D interactive</span>'
@@ -1246,16 +1277,7 @@ def render_html(project_name, repo, sha, site_dir, stock_md, drc_json_path="", s
                 '<button type="button" class="filter-btn" data-view-action="close">Fermer</button>'
                 "</div>"
                 "</div>"
-                '<div class="viewer-stage" id="viewer-3d-stage">'
-                '<div class="viewer-overlay viewer-idle" data-viewer-idle>'
-                '<div class="viewer-idle-row">'
-                "<div>"
-                '<div class="viewer-idle-title">Modèle 3D interactif disponible (Three.js)</div>'
-                '<div class="hint">Chargement automatique dans l\'onglet Rendus 3D, ou cliquez pour l\'activer ici</div>'
-                "</div>"
-                '<button type="button" class="btn btn-primary" data-viewer-load>Charger la vue 3D</button>'
-                "</div>"
-                "</div>"
+                '<div class="viewer-stage" id="viewer-3d-stage" hidden>'
                 '<div class="viewer-overlay viewer-loading" data-viewer-loading hidden>'
                 '<div class="viewer-status-text" aria-live="polite" data-viewer-progress-text>Chargement du modèle 3D…</div>'
                 '<div class="viewer-progress"><div class="viewer-progress-bar" data-viewer-progress-bar></div></div>'
@@ -1882,6 +1904,7 @@ def render_html(project_name, repo, sha, site_dir, stock_md, drc_json_path="", s
     .viewer-card:fullscreen .viewer-stage {{
       flex: 1;
       height: auto;
+      min-height: 0;
     }}
     .viewer-bar {{
       display: flex;
@@ -1923,11 +1946,14 @@ def render_html(project_name, repo, sha, site_dir, stock_md, drc_json_path="", s
       background: var(--raised);
       overscroll-behavior: contain;
     }}
+    .viewer-stage[hidden],
+    .viewer-idle[hidden],
     .viewer-card[data-viewer-state="idle"] .viewer-stage {{
-      height: auto;
-      background: var(--surface);
+      display: none;
     }}
     .viewer-stage canvas {{
+      position: absolute;
+      inset: 0;
       display: block;
       width: 100%;
       height: 100%;
