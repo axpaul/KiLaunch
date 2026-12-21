@@ -40,8 +40,12 @@ class TestHardeningConfig(unittest.TestCase):
         self.assertIn("name: glb_3d", txt)
         self.assertIn("type: export_3d", txt)
         self.assertIn("format: glb", txt)
-        self.assertIn("include_soldermask: true", txt)
-        self.assertIn("include_silkscreen: true", txt)
+        self.assertIn("include_tracks: false", txt)
+        self.assertIn("name: pcb_tex_top", txt)
+        self.assertIn("name: pcb_tex_bottom", txt)
+        self.assertIn("show_components: none", txt)
+        self.assertIn("orthographic: true", txt)
+        self.assertIn("auto_crop: true", txt)
 
     def test_workflow_pinning_privacy_and_zero_emojis(self):
         wf_path = os.path.join(REPO_ROOT, ".github", "workflows", "kicad10-ci.yml")

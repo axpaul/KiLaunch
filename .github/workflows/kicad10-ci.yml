@@ -204,7 +204,7 @@ jobs:
               SKIP_ARGS=(-i jlcpcb_bom_all jlcpcb_cpl_all)
             fi
             if [ "$EXPORT_3D_GLB" != "true" ]; then
-              SKIP_ARGS+=(glb_3d)
+              SKIP_ARGS+=(glb_3d pcb_tex_top pcb_tex_bottom)
             fi
           fi
           kibot -c "$KIBOT_CONFIG" \
@@ -257,11 +257,12 @@ jobs:
                 -e "$SCH_PATH" \
                 -b "$PCB_PATH" \
                 -d build \
-                glb_3d || echo "::warning::GLB 3D export failed; portal will show static PNG renders only."
+                glb_3d pcb_tex_top pcb_tex_bottom || echo "::warning::GLB 3D export failed; portal will show static PNG renders only."
               GLB_FILES=(build/3D/*.glb)
             fi
-            if [ "${#GLB_FILES[@]}" -gt 0 ]; then
-              ls -lh "${GLB_FILES[@]}"
+            TEX_FILES=(build/3D/*-tex.png)
+            if [ "${#GLB_FILES[@]}" -gt 0 ] || [ "${#TEX_FILES[@]}" -gt 0 ]; then
+              ls -lh "${GLB_FILES[@]}" "${TEX_FILES[@]}"
             fi
           fi
 
@@ -665,7 +666,8 @@ jobs:
             build/JLCPCB/*-JLCPCB-CPL.csv
             build/3D/*.step
             build/3D/*.glb
-            build/3D/*.png
+            build/3D/*-top.png
+            build/3D/*-bottom.png
             build/AI-Review/*-ai-review.zip
           )
           gh release create "$TAG" "${ASSETS[@]}" \

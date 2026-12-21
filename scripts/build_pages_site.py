@@ -491,6 +491,8 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
       var fsBtn = card.querySelector('[data-view-action="fullscreen"]');
       var closeBtn = card.querySelector('[data-view-action="close"]');
       var glbUrl = card.dataset.glbUrl || '';
+      var texTopUrl = card.dataset.texTopUrl || '';
+      var texBottomUrl = card.dataset.texBottomUrl || '';
 
       if (fsBtn && !card.requestFullscreen) {
         fsBtn.hidden = true;
@@ -504,6 +506,7 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
       var isVisible = true;
       var isClosed = false;
       var rafId = 0;
+      var pendingFrames = 0;
       var tween = null;
       var viewer = null;
       var currentPreset = 'iso';
@@ -517,6 +520,9 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
         if (idleOverlay) idleOverlay.hidden = state !== 'idle';
         if (loadingOverlay) loadingOverlay.hidden = state !== 'loading';
         if (errorOverlay) errorOverlay.hidden = state !== 'error';
+        if (viewer && viewer.renderer) {
+          viewer.renderer.domElement.hidden = state !== 'ready';
+        }
       }
 
       function updatePresetButtons(preset) {
@@ -534,6 +540,7 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
         viewer.camera.aspect = w / h;
         viewer.camera.updateProjectionMatrix();
         viewer.renderer.setSize(w, h, false);
+        requestRender(2);
       }
 
       function getPresetPosition(preset) {
@@ -557,6 +564,7 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
           viewer.camera.position.copy(targetPos);
           viewer.controls.target.copy(targetCenter);
           viewer.controls.update();
+          requestRender(2);
           return;
         }
         tween = {
@@ -567,11 +575,12 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
           fromTarget: viewer.controls.target.clone(),
           toTarget: targetCenter
         };
+        requestRender(2);
       }
 
       function tick(now) {
         rafId = 0;
-        if (!viewer || !isVisible || isClosed || document.hidden) return;
+        if (!viewer || !isReady || !isVisible || isClosed || document.hidden) return;
         if (tween) {
           var t = Math.min(1, (now - tween.startTime) / tween.duration);
           var ease = 1 - Math.pow(1 - t, 3);
@@ -579,12 +588,18 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
           viewer.controls.target.lerpVectors(tween.fromTarget, tween.toTarget, ease);
           if (t >= 1) tween = null;
         }
-        viewer.controls.update();
+        var moved = viewer.controls.update();
         viewer.renderer.render(viewer.scene, viewer.camera);
-        rafId = window.requestAnimationFrame(tick);
+        if (pendingFrames > 0) pendingFrames -= 1;
+        if (tween !== null || moved || pendingFrames > 0) {
+          rafId = window.requestAnimationFrame(tick);
+        }
       }
 
-      function startLoop() {
+      function requestRender(extraFrames) {
+        if (typeof extraFrames === 'number' && extraFrames > pendingFrames) {
+          pendingFrames = extraFrames;
+        }
         if (!isReady || !isVisible || isClosed || document.hidden || rafId) return;
         rafId = window.requestAnimationFrame(tick);
       }
@@ -600,6 +615,7 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
         isClosed = true;
         isVisible = false;
         tween = null;
+        pendingFrames = 0;
         stopLoop();
         if (document.fullscreenElement === card && document.exitFullscreen) {
           document.exitFullscreen().catch(function () {});
@@ -610,13 +626,266 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
         }
       }
 
+      function loadTextureOptional(THREE, loader, url, maxAnisotropy) {
+        if (!url) return Promise.resolve(null);
+        return new Promise(function (resolve) {
+          loader.load(
+            url,
+            function (tex) {
+              tex.colorSpace = THREE.SRGBColorSpace;
+              tex.anisotropy = Math.min(8, maxAnisotropy || 1);
+              tex.minFilter = THREE.LinearMipmapLinearFilter;
+              tex.magFilter = THREE.LinearFilter;
+              resolve(tex);
+            },
+            undefined,
+            function () {
+              resolve(null);
+            }
+          );
+        });
+      }
+
+      function normalizeForMerge(THREE, geom, worldMatrix, keepColor) {
+        var g = geom.index ? geom.toNonIndexed() : geom.clone();
+        g.applyMatrix4(worldMatrix);
+        if (!g.getAttribute('normal')) {
+          g.computeVertexNormals();
+        }
+        var attrNames = Object.keys(g.attributes);
+        for (var i = 0; i < attrNames.length; i++) {
+          var name = attrNames[i];
+          if (name === 'position' || name === 'normal') continue;
+          if (name === 'color' && keepColor) continue;
+          g.deleteAttribute(name);
+        }
+        if (keepColor && !g.getAttribute('color')) {
+          var count = g.getAttribute('position').count;
+          var white = new Float32Array(count * 3);
+          white.fill(1);
+          g.setAttribute('color', new THREE.BufferAttribute(white, 3));
+        }
+        return g;
+      }
+
+      function applyBoardTextures(THREE, mergeGeometries, root, texTop, texBottom) {
+        if (!texTop && !texBottom) return [];
+        var protectedMeshes = [];
+        try {
+          var pcbMeshes = [];
+          root.traverse(function (obj) {
+            if (!obj.isMesh || !obj.geometry) return;
+            var parentName = (obj.parent && obj.parent.name) || '';
+            if (/_PCB(_\d+)?$/i.test(obj.name || '') || /_PCB$/i.test(parentName)) {
+              pcbMeshes.push(obj);
+            }
+          });
+          if (pcbMeshes.length === 0) return [];
+
+          root.updateMatrixWorld(true);
+          var boardBox = new THREE.Box3();
+          pcbMeshes.forEach(function (m) {
+            boardBox.expandByObject(m);
+          });
+          var spanX = boardBox.max.x - boardBox.min.x;
+          var spanZ = boardBox.max.z - boardBox.min.z;
+          if (!(spanX > 1e-6 && spanZ > 1e-6)) return [];
+
+          var topPos = [];
+          var topNorm = [];
+          var topUv = [];
+          var botPos = [];
+          var botNorm = [];
+          var botUv = [];
+          var edgeGeoms = [];
+          var edgeMat = pcbMeshes[0].material;
+
+          var a = new THREE.Vector3();
+          var b = new THREE.Vector3();
+          var c = new THREE.Vector3();
+          var ab = new THREE.Vector3();
+          var ac = new THREE.Vector3();
+          var fn = new THREE.Vector3();
+
+          pcbMeshes.forEach(function (m) {
+            var g = m.geometry.index ? m.geometry.toNonIndexed() : m.geometry.clone();
+            g.applyMatrix4(m.matrixWorld);
+            if (!g.getAttribute('normal')) g.computeVertexNormals();
+            var pos = g.getAttribute('position');
+            var norm = g.getAttribute('normal');
+            var ePos = [];
+            var eNorm = [];
+            var triCount = Math.floor(pos.count / 3);
+            for (var t = 0; t < triCount; t++) {
+              var i0 = t * 3;
+              var i1 = i0 + 1;
+              var i2 = i0 + 2;
+              a.fromBufferAttribute(pos, i0);
+              b.fromBufferAttribute(pos, i1);
+              c.fromBufferAttribute(pos, i2);
+              ab.subVectors(b, a);
+              ac.subVectors(c, a);
+              fn.crossVectors(ab, ac).normalize();
+
+              if (fn.y > 0.7 && texTop) {
+                topPos.push(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z);
+                topNorm.push(
+                  norm.getX(i0), norm.getY(i0), norm.getZ(i0),
+                  norm.getX(i1), norm.getY(i1), norm.getZ(i1),
+                  norm.getX(i2), norm.getY(i2), norm.getZ(i2)
+                );
+                topUv.push(
+                  (a.x - boardBox.min.x) / spanX, (boardBox.max.z - a.z) / spanZ,
+                  (b.x - boardBox.min.x) / spanX, (boardBox.max.z - b.z) / spanZ,
+                  (c.x - boardBox.min.x) / spanX, (boardBox.max.z - c.z) / spanZ
+                );
+              } else if (fn.y < -0.7 && texBottom) {
+                botPos.push(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z);
+                botNorm.push(
+                  norm.getX(i0), norm.getY(i0), norm.getZ(i0),
+                  norm.getX(i1), norm.getY(i1), norm.getZ(i1),
+                  norm.getX(i2), norm.getY(i2), norm.getZ(i2)
+                );
+                botUv.push(
+                  (boardBox.max.x - a.x) / spanX, (boardBox.max.z - a.z) / spanZ,
+                  (boardBox.max.x - b.x) / spanX, (boardBox.max.z - b.z) / spanZ,
+                  (boardBox.max.x - c.x) / spanX, (boardBox.max.z - c.z) / spanZ
+                );
+              } else {
+                ePos.push(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z);
+                eNorm.push(
+                  norm.getX(i0), norm.getY(i0), norm.getZ(i0),
+                  norm.getX(i1), norm.getY(i1), norm.getZ(i1),
+                  norm.getX(i2), norm.getY(i2), norm.getZ(i2)
+                );
+              }
+            }
+            if (ePos.length > 0) {
+              var eg = new THREE.BufferGeometry();
+              eg.setAttribute('position', new THREE.Float32BufferAttribute(ePos, 3));
+              eg.setAttribute('normal', new THREE.Float32BufferAttribute(eNorm, 3));
+              edgeGeoms.push(eg);
+            }
+            g.dispose();
+          });
+
+          if (topPos.length === 0 && botPos.length === 0) {
+            edgeGeoms.forEach(function (eg) { eg.dispose(); });
+            return [];
+          }
+
+          pcbMeshes.forEach(function (m) {
+            if (m.parent) m.parent.remove(m);
+            m.geometry.dispose();
+          });
+
+          if (topPos.length > 0 && texTop) {
+            var tg = new THREE.BufferGeometry();
+            tg.setAttribute('position', new THREE.Float32BufferAttribute(topPos, 3));
+            tg.setAttribute('normal', new THREE.Float32BufferAttribute(topNorm, 3));
+            tg.setAttribute('uv', new THREE.Float32BufferAttribute(topUv, 2));
+            var tm = new THREE.Mesh(
+              tg,
+              new THREE.MeshStandardMaterial({ map: texTop, roughness: 0.42, metalness: 0.08 })
+            );
+            root.add(tm);
+            protectedMeshes.push(tm);
+          }
+          if (botPos.length > 0 && texBottom) {
+            var bg = new THREE.BufferGeometry();
+            bg.setAttribute('position', new THREE.Float32BufferAttribute(botPos, 3));
+            bg.setAttribute('normal', new THREE.Float32BufferAttribute(botNorm, 3));
+            bg.setAttribute('uv', new THREE.Float32BufferAttribute(botUv, 2));
+            var bm = new THREE.Mesh(
+              bg,
+              new THREE.MeshStandardMaterial({ map: texBottom, roughness: 0.42, metalness: 0.08 })
+            );
+            root.add(bm);
+            protectedMeshes.push(bm);
+          }
+          if (edgeGeoms.length > 0) {
+            var mergedEdge = edgeGeoms.length > 1 ? mergeGeometries(edgeGeoms, false) : edgeGeoms[0];
+            if (mergedEdge) {
+              if (edgeGeoms.length > 1) {
+                edgeGeoms.forEach(function (eg) { eg.dispose(); });
+              }
+              root.add(new THREE.Mesh(mergedEdge, edgeMat));
+            }
+          }
+        } catch (_) {
+          return [];
+        }
+        return protectedMeshes;
+      }
+
+      function mergeStaticMeshes(THREE, mergeGeometries, root, protectedMeshes) {
+        try {
+          var protectedSet = new Set(protectedMeshes || []);
+          var buckets = new Map();
+          var toRemove = [];
+          root.updateMatrixWorld(true);
+
+          root.traverse(function (obj) {
+            if (!obj.isMesh || !obj.geometry || !obj.material) return;
+            if (protectedSet.has(obj)) return;
+            if (Array.isArray(obj.material)) return;
+            var mat = obj.material;
+            var hasColor = Boolean(obj.geometry.getAttribute('color'));
+            var key = mat.uuid + '|' + (hasColor ? '1' : '0');
+            if (!buckets.has(key)) {
+              buckets.set(key, { mat: mat, hasColor: hasColor, items: [] });
+            }
+            buckets.get(key).items.push(obj);
+            toRemove.push(obj);
+          });
+
+          if (toRemove.length < 2) return;
+
+          var mergedGroup = new THREE.Group();
+          var ok = true;
+          buckets.forEach(function (bucket) {
+            if (!ok) return;
+            var geoms = bucket.items.map(function (m) {
+              return normalizeForMerge(THREE, m.geometry, m.matrixWorld, bucket.hasColor);
+            });
+            var merged = geoms.length > 1 ? mergeGeometries(geoms, false) : geoms[0];
+            if (!merged) {
+              geoms.forEach(function (g) { g.dispose(); });
+              ok = false;
+              return;
+            }
+            if (geoms.length > 1) {
+              geoms.forEach(function (g) { g.dispose(); });
+            }
+            mergedGroup.add(new THREE.Mesh(merged, bucket.mat));
+          });
+
+          if (!ok) {
+            mergedGroup.traverse(function (o) {
+              if (o.isMesh && o.geometry) o.geometry.dispose();
+            });
+            return;
+          }
+
+          toRemove.forEach(function (m) {
+            if (m.parent) m.parent.remove(m);
+            m.geometry.dispose();
+          });
+          while (mergedGroup.children.length > 0) {
+            root.add(mergedGroup.children[0]);
+          }
+        } catch (_) {
+          // Keep original meshes on any unexpected geometry layout.
+        }
+      }
+
       function ensureLoaded() {
         isClosed = false;
         isVisible = true;
         if (isReady && viewer) {
           showState('ready');
           setSize();
-          startLoop();
+          requestRender(2);
           return Promise.resolve();
         }
         if (loadPromise) {
@@ -625,7 +894,7 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
         }
         if (!glbUrl) {
           showState('error');
-          if (errorText) errorText.textContent = 'Fichier GLB introuvable pour cette carte.';
+          if (errorText) errorText.textContent = 'Fichier GLB introuvable pour cette carte';
           return Promise.resolve();
         }
         showState('loading');
@@ -636,24 +905,26 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
           import('three'),
           import('three/addons/controls/OrbitControls.js'),
           import('three/addons/loaders/GLTFLoader.js'),
-          import('three/addons/environments/RoomEnvironment.js')
+          import('three/addons/environments/RoomEnvironment.js'),
+          import('three/addons/utils/BufferGeometryUtils.js')
         ]).then(function (mods) {
           var THREE = mods[0];
           var OrbitControls = mods[1].OrbitControls;
           var GLTFLoader = mods[2].GLTFLoader;
           var RoomEnvironment = mods[3].RoomEnvironment;
+          var mergeGeometries = mods[4].mergeGeometries;
 
           var renderer = new THREE.WebGLRenderer({
             antialias: true,
             alpha: false,
-            logarithmicDepthBuffer: true,
             powerPreference: 'high-performance'
           });
-          renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+          renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
           renderer.outputColorSpace = THREE.SRGBColorSpace;
           renderer.toneMapping = THREE.ACESFilmicToneMapping;
           renderer.toneMappingExposure = 1.08;
           renderer.domElement.setAttribute('aria-label', 'Modèle 3D interactif du PCB');
+          renderer.domElement.hidden = true;
           stage.appendChild(renderer.domElement);
 
           var scene = new THREE.Scene();
@@ -682,100 +953,103 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
           controls.addEventListener('start', function () {
             tween = null;
           });
+          controls.addEventListener('change', function () {
+            requestRender(2);
+          });
 
           renderer.setSize(width, height, false);
 
           if (lightQuery) {
             var onThemeChange = function () {
               scene.background.setHex(getBgColor());
+              requestRender(2);
             };
             if (lightQuery.addEventListener) lightQuery.addEventListener('change', onThemeChange);
             else if (lightQuery.addListener) lightQuery.addListener(onThemeChange);
           }
+
+          var texLoader = new THREE.TextureLoader();
+          var maxAniso = renderer.capabilities.getMaxAnisotropy ? renderer.capabilities.getMaxAnisotropy() : 1;
+          var texPromise = Promise.all([
+            loadTextureOptional(THREE, texLoader, texTopUrl, maxAniso),
+            loadTextureOptional(THREE, texLoader, texBottomUrl, maxAniso)
+          ]);
 
           return new Promise(function (resolve, reject) {
             var loader = new GLTFLoader();
             loader.load(
               glbUrl,
               function (gltf) {
-                var model = gltf.scene;
-                var root = new THREE.Group();
-                root.add(model);
+                texPromise.then(function (textures) {
+                  var model = gltf.scene;
+                  var root = new THREE.Group();
+                  root.add(model);
 
-                var initialBox = new THREE.Box3().setFromObject(model);
-                var initialSize = initialBox.getSize(new THREE.Vector3());
-                if (initialSize.z < initialSize.x * 0.5 && initialSize.z < initialSize.y * 0.5) {
-                  model.rotation.x = -Math.PI / 2;
-                }
-
-                model.traverse(function (obj) {
-                  if (!obj.isMesh || !obj.geometry || !obj.material) return;
-                  obj.geometry.computeBoundingBox();
-                  var mBox = obj.geometry.boundingBox;
-                  if (!mBox) return;
-                  var mSize = mBox.getSize(new THREE.Vector3());
-                  var minAxis = Math.min(mSize.x, mSize.y, mSize.z);
-                  var maxAxis = Math.max(mSize.x, mSize.y, mSize.z);
-                  if (maxAxis > 0 && minAxis < maxAxis * 0.005) {
-                    var mats = Array.isArray(obj.material) ? obj.material : [obj.material];
-                    mats.forEach(function (mat) {
-                      if (mat && mat.side === THREE.FrontSide) {
-                        mat.side = THREE.DoubleSide;
-                        mat.needsUpdate = true;
-                      }
-                    });
+                  var initialBox = new THREE.Box3().setFromObject(model);
+                  var initialSize = initialBox.getSize(new THREE.Vector3());
+                  if (initialSize.z < initialSize.x * 0.5 && initialSize.z < initialSize.y * 0.5) {
+                    model.rotation.x = -Math.PI / 2;
                   }
-                });
 
-                root.updateMatrixWorld(true);
-                var box = new THREE.Box3().setFromObject(root);
-                var center = box.getCenter(new THREE.Vector3());
-                var size = box.getSize(new THREE.Vector3());
-                model.position.sub(center);
+                  root.updateMatrixWorld(true);
+                  var box = new THREE.Box3().setFromObject(root);
+                  var center = box.getCenter(new THREE.Vector3());
+                  var size = box.getSize(new THREE.Vector3());
+                  model.position.sub(center);
 
-                scene.add(root);
+                  var protectedMeshes = applyBoardTextures(
+                    THREE,
+                    mergeGeometries,
+                    root,
+                    textures[0],
+                    textures[1]
+                  );
+                  mergeStaticMeshes(THREE, mergeGeometries, root, protectedMeshes);
 
-                var sphere = box.getBoundingSphere(new THREE.Sphere());
-                var radius = Math.max(sphere.radius, 1e-4);
-                var maxDim = Math.max(size.x, size.y, size.z, 1e-4);
+                  scene.add(root);
 
-                camera.near = Math.max(maxDim * 0.002, 1e-4);
-                camera.far = maxDim * 100;
-                camera.updateProjectionMatrix();
+                  var sphere = new THREE.Box3().setFromObject(root).getBoundingSphere(new THREE.Sphere());
+                  var radius = Math.max(sphere.radius, 1e-4);
+                  var maxDim = Math.max(size.x, size.y, size.z, 1e-4);
 
-                var halfFovRad = THREE.MathUtils.degToRad(camera.fov) / 2;
-                var fitDist = (radius / Math.sin(halfFovRad)) * 1.18;
+                  camera.near = Math.max(maxDim * 0.01, 1e-4);
+                  camera.far = maxDim * 40;
+                  camera.updateProjectionMatrix();
 
-                controls.minDistance = maxDim * 0.15;
-                controls.maxDistance = maxDim * 8;
+                  var halfFovRad = THREE.MathUtils.degToRad(camera.fov) / 2;
+                  var fitDist = (radius / Math.sin(halfFovRad)) * 1.18;
 
-                viewer = {
-                  THREE: THREE,
-                  renderer: renderer,
-                  scene: scene,
-                  camera: camera,
-                  controls: controls,
-                  fitDist: fitDist
-                };
-                isReady = true;
-                if (typeof ResizeObserver !== 'undefined') {
-                  var ro = new ResizeObserver(function () {
+                  controls.minDistance = maxDim * 0.15;
+                  controls.maxDistance = maxDim * 8;
+
+                  viewer = {
+                    THREE: THREE,
+                    renderer: renderer,
+                    scene: scene,
+                    camera: camera,
+                    controls: controls,
+                    fitDist: fitDist
+                  };
+                  isReady = true;
+                  if (typeof ResizeObserver !== 'undefined') {
+                    var ro = new ResizeObserver(function () {
+                      setSize();
+                    });
+                    ro.observe(stage);
+                  } else {
+                    window.addEventListener('resize', setSize);
+                  }
+                  if (isClosed) {
+                    showState('idle');
+                    if (loadBtn) loadBtn.textContent = 'Rouvrir la vue 3D';
+                  } else {
+                    showState('ready');
                     setSize();
-                  });
-                  ro.observe(stage);
-                } else {
-                  window.addEventListener('resize', setSize);
-                }
-                if (isClosed) {
-                  showState('idle');
-                  if (loadBtn) loadBtn.textContent = 'Rouvrir la vue 3D';
-                } else {
-                  showState('ready');
-                  setSize();
-                  setView('iso', true);
-                  startLoop();
-                }
-                resolve();
+                    setView('iso', true);
+                    requestRender(3);
+                  }
+                  resolve();
+                });
               },
               function (ev) {
                 if (ev && ev.lengthComputable && ev.total > 0) {
@@ -793,7 +1067,7 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
           if (!isClosed) {
             showState('error');
             if (errorText) {
-              errorText.textContent = 'Impossible de charger la vue 3D interactive (réseau, WebGL ou fichier GLB indisponible).';
+              errorText.textContent = 'Impossible de charger la vue 3D interactive (réseau, WebGL ou fichier GLB indisponible)';
             }
           }
           loadPromise = null;
@@ -859,7 +1133,7 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
           if (isReady && !isClosed) {
             isVisible = true;
             setSize();
-            startLoop();
+            requestRender(2);
           }
         } else {
           isVisible = false;
@@ -869,7 +1143,7 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
 
       document.addEventListener('visibilitychange', function () {
         if (document.hidden) stopLoop();
-        else if (isReady && isVisible && !isClosed) startLoop();
+        else if (isReady && isVisible && !isClosed) requestRender(2);
       });
 
       if (window.__kilaunchActiveTab === 'rendus' || window.location.hash === '#rendus') {
@@ -891,6 +1165,8 @@ def render_html(project_name, repo, sha, site_dir, stock_md, drc_json_path="", s
     digikey_csv = find_first(site_dir, ["BOM/Carts/digikey-bom.csv"])
     step_3d = find_by_suffix(site_dir, "3D", ".step")
     glb_3d = find_by_suffix(site_dir, "3D", ".glb")
+    tex_top = find_by_suffix(site_dir, "3D", "-top-tex.png")
+    tex_bot = find_by_suffix(site_dir, "3D", "-bottom-tex.png")
     top_png = find_by_suffix(site_dir, "3D", "-top.png")
     bot_png = find_by_suffix(site_dir, "3D", "-bottom.png")
     ai_zip = find_by_suffix(site_dir, "AI-Review", "-ai-review.zip")
@@ -945,6 +1221,8 @@ def render_html(project_name, repo, sha, site_dir, stock_md, drc_json_path="", s
         if glb_3d:
             escaped_glb = html.escape(glb_3d)
             escaped_step = html.escape(step_3d) if step_3d else ""
+            escaped_tex_top = html.escape(tex_top) if tex_top else ""
+            escaped_tex_bot = html.escape(tex_bot) if tex_bot else ""
             step_fallback_html = (
                 f'<a class="btn" href="{escaped_step}" download>Télécharger le modèle STEP</a>'
                 if step_3d
@@ -952,7 +1230,8 @@ def render_html(project_name, repo, sha, site_dir, stock_md, drc_json_path="", s
             )
             viewer_card_html = (
                 f'<div class="viewer-card" id="viewer-3d-card" data-viewer-state="idle" '
-                f'data-glb-url="{escaped_glb}" data-step-url="{escaped_step}">'
+                f'data-glb-url="{escaped_glb}" data-step-url="{escaped_step}" '
+                f'data-tex-top-url="{escaped_tex_top}" data-tex-bottom-url="{escaped_tex_bot}">'
                 '<div class="viewer-bar">'
                 '<div class="viewer-title-group">'
                 '<span class="viewer-title">Vue 3D interactive</span>'
@@ -972,17 +1251,17 @@ def render_html(project_name, repo, sha, site_dir, stock_md, drc_json_path="", s
                 '<div class="viewer-idle-row">'
                 "<div>"
                 '<div class="viewer-idle-title">Modèle 3D interactif disponible (Three.js)</div>'
-                '<div class="hint">Chargement automatique dans l\'onglet Rendus 3D, ou cliquez pour l\'activer ici.</div>'
+                '<div class="hint">Chargement automatique dans l\'onglet Rendus 3D, ou cliquez pour l\'activer ici</div>'
                 "</div>"
                 '<button type="button" class="btn btn-primary" data-viewer-load>Charger la vue 3D</button>'
                 "</div>"
                 "</div>"
                 '<div class="viewer-overlay viewer-loading" data-viewer-loading hidden>'
-                '<div class="viewer-status-text" data-viewer-progress-text>Chargement du modèle 3D…</div>'
+                '<div class="viewer-status-text" aria-live="polite" data-viewer-progress-text>Chargement du modèle 3D…</div>'
                 '<div class="viewer-progress"><div class="viewer-progress-bar" data-viewer-progress-bar></div></div>'
                 "</div>"
                 '<div class="viewer-overlay viewer-error" data-viewer-error hidden>'
-                '<div class="viewer-status-text" data-viewer-error-text>Impossible de charger la vue 3D interactive.</div>'
+                '<div class="viewer-status-text" aria-live="polite" data-viewer-error-text>Impossible de charger la vue 3D interactive</div>'
                 '<div class="viewer-error-actions">'
                 f'<a class="btn" href="{escaped_glb}" download>Télécharger le modèle GLB</a>'
                 f"{step_fallback_html}"
@@ -1304,7 +1583,11 @@ def render_html(project_name, repo, sha, site_dir, stock_md, drc_json_path="", s
     )
     meta_html = " · ".join(meta_parts)
 
-    viewer_importmap_html = f"\n{VIEWER_3D_IMPORTMAP}" if glb_3d else ""
+    viewer_importmap_html = (
+        f'\n  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>\n{VIEWER_3D_IMPORTMAP}'
+        if glb_3d
+        else ""
+    )
     viewer_script_html = f"\n{VIEWER_3D_SCRIPT}" if glb_3d else ""
 
     return f"""<!DOCTYPE html>
@@ -1606,7 +1889,7 @@ def render_html(project_name, repo, sha, site_dir, stock_md, drc_json_path="", s
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      padding: 10px 14px;
+      padding: 12px 16px;
       border-bottom: 1px solid var(--border);
       background: var(--surface);
     }}
@@ -1631,13 +1914,14 @@ def render_html(project_name, repo, sha, site_dir, stock_md, drc_json_path="", s
     .viewer-controls {{
       display: flex;
       flex-wrap: wrap;
-      gap: 6px;
+      gap: 8px;
     }}
     .viewer-stage {{
       position: relative;
       width: 100%;
       height: 520px;
       background: var(--raised);
+      overscroll-behavior: contain;
     }}
     .viewer-card[data-viewer-state="idle"] .viewer-stage {{
       height: auto;
@@ -1647,12 +1931,18 @@ def render_html(project_name, repo, sha, site_dir, stock_md, drc_json_path="", s
       display: block;
       width: 100%;
       height: 100%;
-      outline: none;
       touch-action: none;
+    }}
+    .viewer-stage canvas:focus-visible {{
+      outline: 2px solid var(--focus);
+      outline-offset: -2px;
+    }}
+    .viewer-card[data-viewer-state="idle"] .viewer-stage canvas {{
+      display: none;
     }}
     .viewer-overlay[hidden] {{ display: none !important; }}
     .viewer-idle-row {{
-      padding: 14px 16px;
+      padding: 16px;
       display: flex;
       flex-wrap: wrap;
       align-items: center;
@@ -1663,7 +1953,7 @@ def render_html(project_name, repo, sha, site_dir, stock_md, drc_json_path="", s
       font-size: 13px;
       font-weight: 500;
       color: var(--text);
-      margin-bottom: 2px;
+      margin-bottom: 4px;
     }}
     .viewer-loading,
     .viewer-error {{
@@ -1721,6 +2011,8 @@ def render_html(project_name, repo, sha, site_dir, stock_md, drc_json_path="", s
     .render-card img {{
       width: 100%;
       height: auto;
+      aspect-ratio: 4 / 3;
+      object-fit: contain;
       display: block;
       background: #ffffff;
     }}
