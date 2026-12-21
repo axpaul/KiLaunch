@@ -489,6 +489,7 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
       var presetBtns = Array.prototype.slice.call(card.querySelectorAll('[data-view-preset]'));
       var resetBtn = card.querySelector('[data-view-action="reset"]');
       var fsBtn = card.querySelector('[data-view-action="fullscreen"]');
+      var closeBtn = card.querySelector('[data-view-action="close"]');
       var glbUrl = card.dataset.glbUrl || '';
 
       if (fsBtn && !card.requestFullscreen) {
@@ -501,6 +502,7 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
       var loadPromise = null;
       var isReady = false;
       var isVisible = true;
+      var isClosed = false;
       var rafId = 0;
       var tween = null;
       var viewer = null;
@@ -569,7 +571,7 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
 
       function tick(now) {
         rafId = 0;
-        if (!viewer || !isVisible || document.hidden) return;
+        if (!viewer || !isVisible || isClosed || document.hidden) return;
         if (tween) {
           var t = Math.min(1, (now - tween.startTime) / tween.duration);
           var ease = 1 - Math.pow(1 - t, 3);
@@ -583,7 +585,7 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
       }
 
       function startLoop() {
-        if (!isReady || !isVisible || document.hidden || rafId) return;
+        if (!isReady || !isVisible || isClosed || document.hidden || rafId) return;
         rafId = window.requestAnimationFrame(tick);
       }
 
@@ -594,13 +596,31 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
         }
       }
 
+      function closeViewer() {
+        isClosed = true;
+        isVisible = false;
+        tween = null;
+        stopLoop();
+        if (document.fullscreenElement === card && document.exitFullscreen) {
+          document.exitFullscreen().catch(function () {});
+        }
+        showState('idle');
+        if (loadBtn) {
+          loadBtn.textContent = isReady ? 'Rouvrir la vue 3D' : 'Charger la vue 3D';
+        }
+      }
+
       function ensureLoaded() {
+        isClosed = false;
+        isVisible = true;
+        if (isReady && viewer) {
+          showState('ready');
+          setSize();
+          startLoop();
+          return Promise.resolve();
+        }
         if (loadPromise) {
-          if (isReady) {
-            isVisible = true;
-            setSize();
-            startLoop();
-          }
+          showState('loading');
           return loadPromise;
         }
         if (!glbUrl) {
@@ -738,9 +758,6 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
                   fitDist: fitDist
                 };
                 isReady = true;
-                showState('ready');
-                setSize();
-                setView('iso', true);
                 if (typeof ResizeObserver !== 'undefined') {
                   var ro = new ResizeObserver(function () {
                     setSize();
@@ -749,7 +766,15 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
                 } else {
                   window.addEventListener('resize', setSize);
                 }
-                startLoop();
+                if (isClosed) {
+                  showState('idle');
+                  if (loadBtn) loadBtn.textContent = 'Rouvrir la vue 3D';
+                } else {
+                  showState('ready');
+                  setSize();
+                  setView('iso', true);
+                  startLoop();
+                }
                 resolve();
               },
               function (ev) {
@@ -765,9 +790,11 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
             );
           });
         }).catch(function () {
-          showState('error');
-          if (errorText) {
-            errorText.textContent = 'Impossible de charger la vue 3D interactive (réseau, WebGL ou fichier GLB indisponible).';
+          if (!isClosed) {
+            showState('error');
+            if (errorText) {
+              errorText.textContent = 'Impossible de charger la vue 3D interactive (réseau, WebGL ou fichier GLB indisponible).';
+            }
           }
           loadPromise = null;
         });
@@ -777,10 +804,21 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
 
       if (loadBtn) {
         loadBtn.addEventListener('click', function () {
-          isVisible = true;
           ensureLoaded();
         });
       }
+
+      if (closeBtn) {
+        closeBtn.addEventListener('click', function () {
+          closeViewer();
+        });
+      }
+
+      card.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Escape' && document.fullscreenElement !== card && card.dataset.viewerState !== 'idle') {
+          closeViewer();
+        }
+      });
 
       presetBtns.forEach(function (btn) {
         btn.addEventListener('click', function () {
@@ -816,13 +854,10 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
       window.addEventListener('kilaunch:tabchange', function (ev) {
         var key = (ev && ev.detail && ev.detail.tab) || 'all';
         if (key === 'rendus') {
-          isVisible = true;
           ensureLoaded();
-          setSize();
-          startLoop();
         } else if (key === 'all') {
-          isVisible = true;
-          if (isReady) {
+          if (isReady && !isClosed) {
+            isVisible = true;
             setSize();
             startLoop();
           }
@@ -834,11 +869,10 @@ VIEWER_3D_SCRIPT = r"""  <script type="module">
 
       document.addEventListener('visibilitychange', function () {
         if (document.hidden) stopLoop();
-        else if (isReady && isVisible) startLoop();
+        else if (isReady && isVisible && !isClosed) startLoop();
       });
 
       if (window.__kilaunchActiveTab === 'rendus' || window.location.hash === '#rendus') {
-        isVisible = true;
         ensureLoaded();
       }
     })();
@@ -930,6 +964,7 @@ def render_html(project_name, repo, sha, site_dir, stock_md, drc_json_path="", s
                 '<button type="button" class="filter-btn" data-view-preset="bottom" aria-pressed="false">Dessous</button>'
                 '<button type="button" class="filter-btn" data-view-action="reset">Réinitialiser</button>'
                 '<button type="button" class="filter-btn" data-view-action="fullscreen">Plein écran</button>'
+                '<button type="button" class="filter-btn" data-view-action="close">Fermer</button>'
                 "</div>"
                 "</div>"
                 '<div class="viewer-stage" id="viewer-3d-stage">'

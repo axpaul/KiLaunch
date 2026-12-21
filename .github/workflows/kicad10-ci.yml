@@ -194,6 +194,7 @@ jobs:
           KIBOT_CONFIG: ${{ steps.kibot_cfg.outputs.config }}
           SCH_PATH: ${{ steps.kibot_cfg.outputs.sch_path }}
           PCB_PATH: ${{ steps.kibot_cfg.outputs.pcb_path }}
+          EXPORT_3D_GLB: ${{ inputs.export_3d_glb }}
         run: |
           SKIP_ARGS=()
           if [ "$USE_LOCAL" = "false" ]; then
@@ -201,6 +202,9 @@ jobs:
               SKIP_ARGS=(-i jlcpcb_bom_smt jlcpcb_cpl_smt)
             else
               SKIP_ARGS=(-i jlcpcb_bom_all jlcpcb_cpl_all)
+            fi
+            if [ "$EXPORT_3D_GLB" != "true" ]; then
+              SKIP_ARGS+=(glb_3d)
             fi
           fi
           kibot -c "$KIBOT_CONFIG" \
@@ -246,29 +250,19 @@ jobs:
           fi
           kicad-cli pcb drc --refill-zones --format json -o build/Reports/drc.json "$PCB_PATH" || true
           if [ "$EXPORT_3D_GLB" = "true" ]; then
-            mkdir -p build/3D
-            GLB_OUT="build/3D/${PROJECT_NAME}.glb"
-            if ! kicad-cli pcb export glb \
-              --force \
-              --subst-models \
-              --no-dnp \
-              --include-tracks \
-              --include-pads \
-              --include-zones \
-              --include-silkscreen \
-              --include-soldermask \
-              -o "$GLB_OUT" "$PCB_PATH"; then
-              echo "::warning::Full GLB export with tracks/zones failed; retrying without tracks/zones."
-              kicad-cli pcb export glb \
-                --force \
-                --subst-models \
-                --no-dnp \
-                --include-pads \
-                --include-silkscreen \
-                --include-soldermask \
-                -o "$GLB_OUT" "$PCB_PATH" || echo "::warning::GLB 3D export failed; portal will show static PNG renders only."
+            shopt -s nullglob
+            GLB_FILES=(build/3D/*.glb)
+            if [ "${#GLB_FILES[@]}" -eq 0 ]; then
+              kibot -c .kilaunch/kibot/kibot.yaml -s all \
+                -e "$SCH_PATH" \
+                -b "$PCB_PATH" \
+                -d build \
+                glb_3d || echo "::warning::GLB 3D export failed; portal will show static PNG renders only."
+              GLB_FILES=(build/3D/*.glb)
             fi
-            [ -f "$GLB_OUT" ] && ls -lh "$GLB_OUT"
+            if [ "${#GLB_FILES[@]}" -gt 0 ]; then
+              ls -lh "${GLB_FILES[@]}"
+            fi
           fi
 
       - name: Check Stackup, SCH/PCB Sync & Custom CPL Footprints

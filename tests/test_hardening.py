@@ -37,6 +37,11 @@ class TestHardeningConfig(unittest.TestCase):
         self.assertIn("name: jlcpcb_cpl_smt", txt)
         self.assertIn("name: jlcpcb_bom_all", txt)
         self.assertIn("name: jlcpcb_cpl_all", txt)
+        self.assertIn("name: glb_3d", txt)
+        self.assertIn("type: export_3d", txt)
+        self.assertIn("format: glb", txt)
+        self.assertIn("include_soldermask: true", txt)
+        self.assertIn("include_silkscreen: true", txt)
 
     def test_workflow_pinning_privacy_and_zero_emojis(self):
         wf_path = os.path.join(REPO_ROOT, ".github", "workflows", "kicad10-ci.yml")
@@ -55,7 +60,7 @@ class TestHardeningConfig(unittest.TestCase):
         self.assertIn("!inputs.confidential", txt)
         self.assertIn("needs.bom-stock.outputs.is_private != 'true'", txt)
         self.assertIn("--refill-zones", txt)
-        self.assertIn("kicad-cli pcb export glb", txt)
+        self.assertIn("glb_3d", txt)
         self.assertIn('[[ "$GITHUB_REF_STR" == refs/tags/v* ]]', txt)
         self.assertNotIn("--clobber", txt)
         self.assertIn("timeout-minutes:", txt)

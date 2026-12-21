@@ -259,6 +259,22 @@ outputs:
       output: '%f.%x'
       no_virtual: true
 
+  - name: glb_3d
+    comment: Export 3D Web GLB model with components, copper, silkscreen and soldermask
+    type: export_3d
+    dir: 3D
+    options:
+      output: '%f.%x'
+      format: glb
+      origin: center
+      subst_models: true
+      include_tracks: true
+      include_pads: true
+      include_zones: true
+      include_silkscreen: true
+      include_soldermask: true
+      no_virtual: true
+
   - name: pcb_render_top
     comment: 3D Top Render PNG
     type: render_3d

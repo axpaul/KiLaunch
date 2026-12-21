@@ -385,7 +385,8 @@ class TestAiContextAndPages(unittest.TestCase):
             self.assertIn("OrbitControls", html_with_glb)
             self.assertIn("logarithmicDepthBuffer", html_with_glb)
             self.assertIn("kilaunch:tabchange", html_with_glb)
-            for label in ("Iso", "Dessus", "Dessous", "Réinitialiser", "Plein écran"):
+            self.assertIn('data-view-action="close"', html_with_glb)
+            for label in ("Iso", "Dessus", "Dessous", "Réinitialiser", "Plein écran", "Fermer"):
                 self.assertIn(f">{label}</button>", html_with_glb)
 
             # Without GLB: no importmap, no viewer card, static PNGs still rendered
