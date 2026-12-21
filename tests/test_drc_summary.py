@@ -114,6 +114,68 @@ class TestDrcSummary(unittest.TestCase):
                 rc = drc_summary.main(["--drc-json", str(drc_json), "--strict"])
             self.assertEqual(rc, 0)
 
+    def test_groups_and_environment_classification(self) -> None:
+        drc = {
+            "source": "Board.kicad_pcb",
+            "kicad_version": "10.0.0",
+            "violations": [
+                {
+                    "type": "silk_overlap",
+                    "severity": "warning",
+                    "description": "Silkscreen clearance",
+                    "items": [
+                        {
+                            "description": "Reference field of R1",
+                            "pos": {"x": 12.5, "y": 34.25},
+                        }
+                    ],
+                },
+                {
+                    "type": "lib_footprint_issues",
+                    "severity": "warning",
+                    "description": "The current configuration does not include the footprint library 'Connector_JST'",
+                    "items": [{"description": "Footprint J1"}],
+                },
+                {
+                    "type": "lib_footprint_issues",
+                    "severity": "warning",
+                    "description": "Custom footprint issue not caused by missing table",
+                    "items": [{"description": "Footprint U1"}],
+                },
+            ],
+            "unconnected_items": [],
+        }
+        analysis = drc_summary.analyze_drc(drc)
+        counts = analysis["counts"]
+        self.assertEqual(counts["warnings"], 3)
+        self.assertEqual(counts["design_warnings"], 2)
+        self.assertEqual(counts["environment_findings"], 1)
+        self.assertEqual(counts["design_errors"], 0)
+
+        groups = analysis["groups"]
+        self.assertEqual(len(groups), 3)
+        by_key = {(g["type"], g["scope"]): g for g in groups}
+        self.assertIn(("silk_overlap", "design"), by_key)
+        self.assertIn(("lib_footprint_issues", "environment"), by_key)
+        self.assertIn(("lib_footprint_issues", "design"), by_key)
+        silk = by_key[("silk_overlap", "design")]
+        self.assertTrue(silk["known"])
+        self.assertEqual(silk["occurrences"][0]["items"][0]["x_mm"], 12.5)
+        # Environment findings are sorted after design findings.
+        self.assertEqual(groups[-1]["scope"], "environment")
+
+        md = drc_summary.render_markdown(analysis)
+        self.assertIn("`2` design, `1` CI environment", md)
+        self.assertIn("Environnement CI", md)
+        self.assertIn("Serigraphie qui se chevauche", md)
+
+    def test_drc_catalog_unknown_type_fallback(self) -> None:
+        info = drc_summary.describe("custom_future_rule", fallback="Custom rule")
+        self.assertFalse(info["known"])
+        self.assertEqual(info["title"], "Custom rule")
+        self.assertTrue(info["why"])
+        self.assertTrue(info["fix"])
+
 
 if __name__ == "__main__":
     unittest.main()
