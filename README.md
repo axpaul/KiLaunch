@@ -1,5 +1,7 @@
 # KiLaunch
 
+🌐 **Langue / Language :** [🇫🇷 Français](README.md) | [🇬🇧 English](README.en.md)
+
 Pipeline **CI/CD matérielle réutilisable** pour projets **KiCad 10** sur GitHub Actions.
 
 Au lieu de dupliquer les fichiers KiBot, scripts Python et workflows dans chaque carte électronique, **KiLaunch** centralise toute la chaîne en un seul dépôt :
